@@ -48,7 +48,7 @@ test.each(["loaded", "pending"])(
                 type: "assistant",
                 agent: session.agent,
                 model: session.model,
-                time: { created: 2 },
+                time: { created: 2, completed: 3 },
                 content: [{ type: "text", text: `[${label}](artifacts/lms-roadmap.png)\n\n[HTTPS control](${https})` }],
               },
             ],
