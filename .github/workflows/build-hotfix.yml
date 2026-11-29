@@ -1,0 +1,52 @@
+name: Build OpenCode hotfix for macOS
+
+on:
+  push:
+    branches: [opencode-2.4.2-hotfix]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Test local file links
+        working-directory: packages/util
+        run: bun test src/open.test.ts
+
+      - name: Test link clicks and compact tab tooltips
+        working-directory: packages/tui
+        run: >
+          bun test --timeout 30000
+          test/app-links.test.ts
+          test/ui/link.test.tsx
+          test/component/session-tabs-rail.test.tsx
+
+      - name: Build native CLI
+        working-directory: packages/cli
+        env:
+          OPENCODE_CHANNEL: latest
+          OPENCODE_VERSION: 2.4.2
+        run: |
+          test "$(uname -m)" = arm64
+          bun run script/build.ts --single --skip-install
+
+      - name: Verify and package executable
+        run: |
+          bin_dir=packages/cli/dist/cli-darwin-arm64/bin
+          "$bin_dir/opencode" --version
+          tar -czf "$RUNNER_TEMP/opencode-2.4.2-hotfix-darwin-arm64.tar.gz" -C "$bin_dir" opencode
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opencode-2.4.2-hotfix-darwin-arm64
+          path: ${{ runner.temp }}/opencode-2.4.2-hotfix-darwin-arm64.tar.gz
+          if-no-files-found: error
