@@ -127,7 +127,7 @@ export const settingsConfigured = (input: Options = {}, databasePath?: string) =
 
 export const settingsNode = settingsConfigured()
 
-export const configured = (input?: Options) => {
+export const configured = (input?: Options, purpose: "workspace" | "configuration" = "workspace") => {
   return makeLocationNode({
     service: Service,
     layer: Layer.effect(
@@ -140,13 +140,15 @@ export const configured = (input?: Options) => {
         const options = yield* Settings
         const enabled = options.enabled === true
         const approval = options.approval ?? "on-request"
+        // Server configuration needs its global policies and providers, but cannot host agent execution.
+        const localWorkspace = purpose === "workspace" && location.workspaceID === undefined
         const unavailable =
-          enabled && location.workspaceID !== undefined
+          enabled && !localWorkspace
             ? new UnavailableError({ message: "Sandboxed operations require a supported local execution host." })
             : undefined
         // Scratch lives as long as this Location, including its background jobs.
         const scratch =
-          enabled && options.backend && location.workspaceID === undefined
+          enabled && options.backend && localWorkspace
             ? yield* Effect.acquireRelease(
                 Effect.tryPromise({
                   try: () => fs.mkdtemp(path.join(global.tmp, "sandbox-")),
@@ -409,3 +411,4 @@ export const configured = (input?: Options) => {
 }
 
 export const node = configured()
+export const configurationNode = configured(undefined, "configuration")

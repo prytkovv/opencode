@@ -20,6 +20,7 @@ const authorization = `Basic ${btoa("opencode:secret")}`
 const fixture = Effect.fnUntraced(function* (sandbox: Sandbox.Options = {}) {
   const tmp = yield* tmpdirScoped("opencode-sandbox-server-")
   const directory = path.join(tmp.path, "project")
+  const config = path.join(tmp.path, "config")
   yield* Effect.promise(() => fs.mkdir(directory))
   const handler = yield* ServerFetch.make(
     {
@@ -35,7 +36,7 @@ const fixture = Effect.fnUntraced(function* (sandbox: Sandbox.Options = {}) {
         Global.node.replace(
           Global.layerWith({
             home: tmp.path,
-            config: path.join(tmp.path, "config"),
+            config,
             data: path.join(tmp.path, "data"),
             state: path.join(tmp.path, "state"),
             tmp: path.join(tmp.path, "tmp"),
@@ -47,11 +48,12 @@ const fixture = Effect.fnUntraced(function* (sandbox: Sandbox.Options = {}) {
   )
   return {
     directory,
+    config,
     handler,
-    request: (headers = { authorization }) =>
+    request: (headers = { authorization }, location = directory) =>
       Effect.promise(() =>
         handler(
-          new Request(`http://opencode.local/api/experimental/sandbox/status?location[directory]=${encodeURIComponent(directory)}`, {
+          new Request(`http://opencode.local/api/experimental/sandbox/status?location[directory]=${encodeURIComponent(location)}`, {
             headers,
           }),
         ),
@@ -135,6 +137,36 @@ kernel("embedded routes report checked strict and broad policies with canonical 
       })
       expect(status.writableRoots).toContain(yield* Effect.promise(() => fs.realpath(f.directory)))
     }
+  }),
+)
+
+kernel("credential import uses global policy without opening the configuration directory as a workspace", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture({ enabled: true })
+    yield* Effect.promise(() =>
+      Bun.write(
+        path.join(f.config, "opencode.json"),
+        JSON.stringify({ policies: [{ action: "integration.connect", resource: "anthropic", effect: "deny" }] }),
+      ),
+    )
+    const create = (integrationID: string) =>
+      Effect.promise(() =>
+        f.handler(
+          new Request("http://opencode.local/api/credential", {
+            method: "POST",
+            headers: { authorization, "content-type": "application/json" },
+            body: JSON.stringify({ integrationID, value: { type: "key", key: "test-key" } }),
+          }),
+        ),
+      )
+
+    const allowed = yield* create("openai")
+    expect(allowed.status).toBe(200)
+    expect(yield* Effect.promise(() => allowed.json())).toMatchObject({
+      data: { integrationID: "openai", active: true },
+    })
+    expect((yield* create("anthropic")).status).toBe(400)
+    expect((yield* f.request(undefined, f.config)).status).toBe(503)
   }),
 )
 

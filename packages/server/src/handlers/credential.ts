@@ -17,7 +17,7 @@ export const CredentialHandler = HttpApiBuilder.group(Api, "server.credential", 
     const locations = yield* LocationServiceMap.Service
     // Credentials are global, so `integration.connect` is read from the global config Location, which carries managed
     // policy, the Console document, and user config.
-    const services = locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }))
+    const services = locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }), "configuration")
     return handlers
       .handle(
         "credential.list",

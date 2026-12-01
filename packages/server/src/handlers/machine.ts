@@ -59,7 +59,7 @@ export const machinesEnabled = Effect.gen(function* () {
   const global = yield* Global.Service
   const locations = yield* LocationServiceMap.Service
   return Flag.enabled("machines").pipe(
-    Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }))),
+    Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }), "configuration")),
     Effect.orElseSucceed(() => false),
   )
 })
