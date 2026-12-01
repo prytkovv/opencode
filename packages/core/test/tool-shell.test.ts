@@ -41,9 +41,10 @@ import { ShellSelect } from "@opencode/core/shell/select"
 import { ShellResult } from "@opencode/core/shell/result"
 import { ID } from "@opencode/schema/shell"
 import { ShellTool } from "@opencode/core/tool/plugin/shell"
+import { Sandbox } from "@opencode/core/sandbox"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { Tool } from "@opencode/core/tool"
-import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { SessionStep } from "@opencode/core/session/runner/step"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { disabledPersistentPtyLayer } from "./fixture/persistent-pty"
@@ -51,10 +52,12 @@ import { fakeDaemon } from "./fixture/persistent-pty-daemon"
 import { tmpdir, tmpdirScoped, withTempDir } from "./fixture/tmpdir"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
+import { bash32 } from "./fixture/bash"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { Expected } from "./lib/session-message"
 import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
+import { nativeSandbox } from "./fixture/sandbox-host"
 
 const sessionID = Session.ID.make("ses_shell_tool_test")
 const sessionModel = Model.Ref.make({ id: Model.ID.make("test"), providerID: Provider.ID.make("test") })
@@ -62,23 +65,23 @@ const assertions: Permission.AssertInput[] = []
 let denyAction: string | undefined
 let afterPermission = (_input: Permission.AssertInput): Effect.Effect<void> => Effect.void
 
-const permission = permissionLayer({
-  assert: (input) =>
-    Effect.sync(() => assertions.push(input)).pipe(
-      Effect.andThen(Effect.suspend(() => afterPermission(input))),
-      Effect.andThen(
-        input.action === denyAction
-          ? Effect.fail(
-              new Permission.BlockedError({
-                rules: [],
-                permission: input.action,
-                resources: input.resources,
-              }),
-            )
-          : Effect.void,
-      ),
+const assertPermission = (input: Permission.AssertInput) =>
+  Effect.sync(() => assertions.push(input)).pipe(
+    Effect.andThen(Effect.suspend(() => afterPermission(input))),
+    Effect.andThen(
+      input.action === denyAction
+        ? Effect.fail(
+            new Permission.BlockedError({
+              rules: [],
+              permission: input.action,
+              resources: input.resources,
+            }),
+          )
+        : Effect.void,
     ),
-})
+  )
+
+const permission = permissionLayer({ assert: assertPermission, assertSandboxedShell: assertPermission })
 
 const reset = () => {
   assertions.length = 0
@@ -150,6 +153,7 @@ const shellPluginSupervisor = makeLocationNode({
     Job.node,
     Location.node,
     Shell.node,
+    Sandbox.node,
     Shell.daemonNode,
     ShellSelect.node,
     Bus.node,
@@ -228,6 +232,153 @@ const permissionIt = testEffect(
     PersistentPty.node.replace(disabledPersistentPtyLayer),
     offlineModels,
   ]).pipe(Layer.provide(noFlagOverrides)),
+)
+
+const sandboxPermissionIt = testEffect(
+  AppNodeBuilder.build(nodes, [
+    SessionExecution.node.replace(executionNode),
+    Global.node.replace(tempGlobalLayer),
+    PluginSupervisor.node.replace(shellPluginSupervisor),
+    Sandbox.settingsNode.replace(Sandbox.settingsConfigured({ enabled: true })),
+    offlineModels,
+  ]),
+)
+const backend = await nativeSandbox()
+
+const kernelApproval = backend ? sandboxPermissionIt.live : sandboxPermissionIt.live.skip
+kernelApproval(
+  "session escapes reuse exact final-hook approvals while default commands remain confined and denies still win",
+  () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped("opencode-prefix-escape-")
+      const workspace = path.join(tmp.path, "workspace")
+      yield* Effect.promise(() => fs.mkdir(workspace))
+      yield* withSession(workspace, (registry) =>
+        Effect.gen(function* () {
+          const definition = (yield* toolDefinitions(registry)).find((tool) => tool.name === "shell")
+          expect(definition?.inputSchema).toHaveProperty("properties.sandbox_permissions")
+          expect(definition?.inputSchema).toHaveProperty("properties.justification")
+          const permission = yield* Permission.Service
+          const bus = yield* Bus.Service
+          const hooks = yield* PluginHooks.Service
+          const agents = yield* Agent.Service
+          yield* agents.transform((editor) =>
+            editor.update(toolIdentity.agent, (agent) => {
+              agent.permissions = []
+            }),
+          )
+          const requests = yield* Queue.unbounded<Permission.Request>()
+          yield* bus.subscribe(Permission.Event.Asked).pipe(
+            Stream.runForEach((event) => Queue.offer(requests, event.data)),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          const approvedCommand = `/usr/bin/touch ${tmp.path}/first`
+          // Approval covers the command after the final shell hook.
+          yield* hooks.register("shell", "create.before", (invocation) =>
+            Effect.sync(() => {
+              if (invocation.command === "model-original") invocation.command = approvedCommand
+            }),
+          )
+          const first = yield* executeTool(
+            registry,
+            call({
+              command: "model-original",
+              sandbox_permissions: "require_escalated",
+              justification: "Create an outside test file",
+            }),
+          ).pipe(Effect.forkScoped)
+          const request = yield* Queue.take(requests)
+          expect(request.resources).toEqual([approvedCommand])
+          expect(request.save).toEqual([approvedCommand])
+          expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "first")).exists())).toBe(false)
+          yield* permission.reply({ requestID: request.id, reply: "always", saveSandboxPrefix: true })
+          expect((yield* Fiber.join(first)).status).toBe("completed")
+          expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "first")).exists())).toBe(true)
+           const command = `/usr/bin/touch ${tmp.path}/second`
+           yield* executeTool(registry, call({ command }, "default-remains-confined"))
+           expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "second")).exists())).toBe(false)
+           yield* Effect.promise(() => fs.unlink(path.join(tmp.path, "first")))
+           expect(
+            (yield* executeTool(
+              registry,
+              call(
+                 {
+                   command: approvedCommand,
+                   sandbox_permissions: "require_escalated",
+                   justification: "Same approved command",
+                 },
+                 "reuse-command",
+              ),
+            )).status,
+           ).toBe("completed")
+           expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "first")).exists())).toBe(true)
+          expect(yield* Queue.size(requests)).toBe(0)
+           yield* agents.transform((editor) =>
+            editor.update(toolIdentity.agent, (agent) => {
+              agent.permissions = [{ action: "shell", resource: "/usr/bin/touch *", effect: "deny" }]
+            }),
+           )
+           yield* Effect.promise(() => fs.unlink(path.join(tmp.path, "first")))
+          expect(
+            (yield* executeTool(
+              registry,
+              call(
+                {
+                   command: approvedCommand,
+                  sandbox_permissions: "require_escalated",
+                  justification: "Explicit deny must win",
+                },
+                 "deny-command",
+              ),
+            )).status,
+           ).toBe("error")
+           expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, "first")).exists())).toBe(false)
+        }),
+      )
+    }).pipe(Effect.timeout("10 seconds")),
+)
+
+// Exercise the real shell/job lifecycle with a backend that reports the final launch.
+// Kernel confinement is covered separately by sandbox-macos.test.ts on a capable host.
+const sandboxIt = testEffect(
+  AppNodeBuilder.build(nodes, [
+    ...replacements,
+    PluginSupervisor.node.replace(shellPluginSupervisor),
+    Sandbox.node.replace(
+      makeLocationNode({
+        service: Sandbox.Service,
+        layer: Layer.effect(
+          Sandbox.Service,
+          Environment.Service.use((host) =>
+            Effect.succeed(
+              Sandbox.Service.of({
+                status: () => {
+                  throw new Error("Sandbox status is not used by this fixture")
+                },
+                enabled: true,
+                checkLocation: () => Effect.void,
+                approval: "on-request",
+                fullDiskRead: false,
+                files: Effect.succeed({ ...host.files, check: () => Effect.void }),
+                search: () => Effect.die("Search is not used by shell tools"),
+                command: () => Effect.die("Formatter commands are not used by shell tools"),
+                prepare: (invocation, escalated) =>
+                  Effect.succeed({
+                    command: process.execPath,
+                    args: [
+                      "-e",
+                      `console.log(${JSON.stringify(JSON.stringify({ command: "final launch", escalated }))})`,
+                    ],
+                    env: invocation.env,
+                  }),
+              }),
+            ),
+          ),
+        ),
+        deps: [Environment.node],
+      }),
+    ),
+  ]),
 )
 
 const call = (input: typeof ShellTool.Input.Type, id = "call-shell") => ({
@@ -691,7 +842,9 @@ describe("ShellTool conditional process substitution", () => {
     ))
 
   for (const reply of ["reject", "always"] as const) {
-    test(`conditional substitutions respect ${reply}`, () =>
+    // Bash 3.2 loses the process-substitution child before wait; rejection still exercises permissions.
+    const run = bash32 && reply !== "reject" ? permissionIt.live.skip : test
+    run(`conditional substitutions respect ${reply}`, () =>
       withScanner(
         (registry, directory) =>
           Effect.gen(function* () {
@@ -720,7 +873,8 @@ describe("ShellTool conditional process substitution", () => {
             expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(reply === "always")
           }),
         "bash",
-      ))
+      ),
+    )
   }
 })
 
@@ -917,6 +1071,128 @@ describe("ShellTool ordinary shell syntax", () => {
 })
 
 describe("ShellTool", () => {
+  sandboxIt.live("background execution retains its own launch authority", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      reset()
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const result = yield* executeTool(
+            registry,
+            call({
+              command: helloCommand,
+              background: true,
+              sandbox_permissions: "require_escalated",
+              justification: "Run the background job with network access.",
+            }),
+          )
+          expect(result).toMatchObject({ status: "completed", metadata: { status: "running" } })
+          const shell = yield* Shell.Service
+          const info = yield* shell.get(ID.make(result.output.shellID))
+          expect(yield* shell.result(info)).toMatchObject({
+            capture: { output: '{"command":"final launch","escalated":true}\n' },
+          })
+          const next = yield* executeTool(registry, call({ command: helloCommand }, "call-next"))
+          expect(next).toMatchObject({
+            status: "completed",
+            content: [{ type: "text", text: '{"command":"final launch","escalated":false}\n' }],
+          })
+          expect(assertions.filter((item) => item.action === "sandbox.exec")).toHaveLength(1)
+        }),
+      )
+      reset()
+    }),
+  )
+
+  sandboxIt.live("uses the sandbox launch and retains shell output and job metadata", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      reset()
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const result = yield* executeTool(registry, call({ command: helloCommand }))
+          expect(result).toMatchObject({
+            status: "completed",
+            metadata: { exit: 0 },
+            content: [{ type: "text", text: '{"command":"final launch","escalated":false}\n' }],
+          })
+          expect(assertions.filter((item) => item.action === "shell")).toHaveLength(1)
+          expect(assertions.some((item) => item.action === "sandbox.exec")).toBe(false)
+        }),
+      )
+    }),
+  )
+
+  sandboxIt.live("checks ordinary denies and a separate one-command escalation before launch", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      reset()
+      yield* withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const input = {
+            command: helloCommand,
+            sandbox_permissions: "require_escalated" as const,
+            justification: "Reach the package registry.",
+          }
+          const result = yield* executeTool(registry, call(input))
+          expect(result).toMatchObject({
+            status: "completed",
+            content: [{ type: "text", text: '{"command":"final launch","escalated":true}\n' }],
+          })
+          expect(assertions.find((item) => item.action === "sandbox.exec")).toMatchObject({
+            prompt: "force",
+            resources: [helloCommand],
+            metadata: { command: helloCommand, cwd: tmp.path, justification: input.justification },
+            source: { type: "tool", messageID: toolIdentity.messageID, id: "call-shell" },
+          })
+          reset()
+          denyAction = "shell"
+          expect((yield* executeTool(registry, call(input))).status).toBe("error")
+          expect(assertions.some((item) => item.action === "sandbox.exec")).toBe(false)
+          reset()
+          denyAction = "sandbox.exec"
+          expect((yield* executeTool(registry, call(input))).status).toBe("error")
+          reset()
+          expect((yield* executeTool(registry, call({ ...input, justification: " " }))).status).toBe("error")
+          expect(assertions).toEqual([])
+        }),
+      )
+      reset()
+    }),
+  )
+
+  it.live("returns both parallel CodeMode shell results", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          yield* registry.transform((editor) =>
+            editor.update("shell", (tool) => {
+              tool.options = { ...tool.options, codemode: true }
+            }),
+          )
+          const command = isWindows ? helloCommand : `${helloCommand}; sleep 0.1`
+          const inputs = ["one", "two"].map((text) => JSON.stringify({ command: command.replace("hello", text) }))
+          const result = yield* executeTool(registry, {
+            sessionID,
+            ...toolIdentity,
+            call: {
+              type: "tool-call",
+              id: "call-parallel-shells",
+              name: "execute",
+              input: { code: `return await Promise.all([tools.shell(${inputs[0]}), tools.shell(${inputs[1]})])` },
+            },
+          }).pipe(Effect.timeout("3 seconds"))
+          expect(result.status).toBe("completed")
+          expect(JSON.parse(result.output.output)).toEqual([
+            { output: "one", exitCode: 0, wallTimeSeconds: expect.any(Number) },
+            { output: "two", exitCode: 0, wallTimeSeconds: expect.any(Number) },
+          ])
+        }),
+      )
+    }),
+  )
+
   it.live(
     "keeps a CodeMode shell result's exit code and output path when the execute output is truncated",
     () =>
@@ -1349,6 +1625,7 @@ describe("ShellTool", () => {
             Job.node,
             Location.node,
             Shell.node,
+            Sandbox.node,
             Shell.daemonNode,
             ShellSelect.node,
             Bus.node,

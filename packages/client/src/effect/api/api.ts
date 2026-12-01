@@ -1996,6 +1996,9 @@ export type PermissionReplyInput = {
   readonly requestID: Permission.ID
   readonly decision: Permission.Reply
   readonly message?: string | undefined
+  readonly experimental?:
+    | { readonly acknowledgeSandbox?: boolean | undefined; readonly saveSandboxPrefix?: boolean | undefined }
+    | undefined
 }
 export type PermissionReplyOutput = void
 export type PermissionReplyOperation<E = never> = (
@@ -2979,6 +2982,24 @@ export interface DebugApi<E = never> {
   readonly location: { readonly list: DebugLocationListOperation<E>; readonly evict: DebugLocationEvictOperation<E> }
 }
 
+export type ExperimentalSandboxStatusInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+export type ExperimentalSandboxStatusOutput = {
+  readonly active: boolean
+  readonly reads: "unrestricted" | "restricted" | "broad"
+  readonly escalation: "on-request" | "never" | "disabled"
+  readonly writableRoots: ReadonlyArray<string>
+  readonly readableRoots: ReadonlyArray<string>
+}
+export type ExperimentalSandboxStatusOperation<E = never> = (
+  input?: ExperimentalSandboxStatusInput,
+) => Effect.Effect<ExperimentalSandboxStatusOutput, E>
+
+export interface ExperimentalSandboxApi<E = never> {
+  readonly status: ExperimentalSandboxStatusOperation<E>
+}
+
 export type ExperimentalMigrationV1StatusOutput =
   | { readonly status: "required" | "completed" }
   | {
@@ -3322,6 +3343,7 @@ export interface AppApi<E = never> {
     readonly integration: ExperimentalIntegrationApi<E>
     readonly mcp: ExperimentalMcpApi<E>
     readonly file: ExperimentalFileApi<E>
+    readonly sandbox: ExperimentalSandboxApi<E>
     readonly migration: ExperimentalMigrationApi<E>
     readonly usage: ExperimentalUsageApi<E>
     readonly flag: ExperimentalFlagApi<E>

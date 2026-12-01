@@ -1,18 +1,19 @@
 export * as SessionRestart from "./restart.js"
 
-import { Cause, Context, Effect, Layer, Option, Schema } from "effect"
+import { Cause, Context, Effect, Layer, Option, Result, Schema } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { ID } from "@opencode/schema/shell"
 import { FSUtil } from "@opencode/util/fs-util"
+import { AgentFiles } from "../../agent-files.js"
 import { BlobStore } from "../../blob-store.js"
 import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
-import { Environment } from "../../environment/index.js"
 import { Instance } from "../../instance/service.js"
 import { Job } from "../../job.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { CodeModeJob } from "../../codemode/job.js"
+import { Sandbox } from "../../sandbox.js"
 import { Session } from "../../session.js"
 import { Shell } from "../../shell.js"
 import { ShellTool } from "../../tool/plugin/shell.js"
@@ -123,7 +124,11 @@ export const layer = (options?: Options) =>
         return true
       })
 
-      const restartMessage = (background: Job.Background, recovery: Exclude<Job.Recovery, { kind: "subagent" }>) => {
+      const restartMessage = (
+        background: Job.Background,
+        recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
+        videoLossReason = "its project folder no longer exists",
+      ) => {
         if (recovery.kind === "codemode") return CodeModeJob.notice(background)
         const state = background.status === "running" ? "cancelled" : background.status
         if (recovery.kind === "shell") {
@@ -149,7 +154,7 @@ export const layer = (options?: Options) =>
         if (recovery.kind === "video") {
           const body =
             background.status === "running"
-              ? `Video request for ${recovery.path} couldn't be saved after the server restarted: its project folder no longer exists.`
+              ? `Video request for ${recovery.path} couldn't be saved after the server restarted: ${videoLossReason}.`
               : state === "completed"
                 ? (background.output ?? `Video request finished. Saved video: ${recovery.path}.`)
                 : state === "error"
@@ -184,12 +189,13 @@ export const layer = (options?: Options) =>
       const recoverToolJob = Effect.fnUntraced(function* (
         background: Job.Background,
         recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
+        videoLossReason?: string,
       ) {
         const delivered = yield* sessions
           .synthetic({
             id: background.notificationID,
             sessionID: recovery.sessionID,
-            ...restartMessage(background, recovery),
+            ...restartMessage(background, recovery, videoLossReason),
             // Restart notices must not revive idle owners of long-lived background tools.
             // Interrupted executions resume separately after their notices are admitted.
             resume: false,
@@ -222,6 +228,14 @@ export const layer = (options?: Options) =>
         yield* jobs.completeBackground(background.notificationID)
       })
 
+      // Location boot surfaces sandbox initialization failures as defects. Preserve all other causes.
+      const sandboxInitializationError = (cause: Cause.Cause<never>) => {
+        const defects = cause.reasons.map((reason) => (Cause.isDieReason(reason) ? reason.defect : undefined))
+        if (defects.every((defect) => defect instanceof Sandbox.UnavailableError) && defects[0])
+          return Result.succeed(defects[0])
+        return Result.fail(cause)
+      }
+
       // The video service keeps polling a running video itself, here or in another server, so the tool's wait, copy and
       // notice just continue. Without the session's Location it is reported as lost.
       const recoverVideoJob = Effect.fnUntraced(function* (
@@ -231,27 +245,37 @@ export const layer = (options?: Options) =>
       ) {
         if (background.status !== "running") return yield* recoverToolJob(background, recovery)
         const session = yield* store.get(recovery.sessionID)
-        const services = session
-          ? yield* Effect.all([
-              Effect.serviceOption(VideoGeneration.Service),
-              Effect.serviceOption(BlobStore.Service),
-              Effect.serviceOption(FSUtil.Service),
-              Effect.serviceOption(Environment.Service),
-            ]).pipe(
-              Effect.map((found) => Option.all(found)),
-              instances.provide(session),
-              Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())),
-            )
-          : Option.none()
+        if (!session) return yield* recoverToolJob(background, recovery)
+        const acquired = yield* Effect.all([
+          Effect.serviceOption(VideoGeneration.Service),
+          Effect.serviceOption(BlobStore.Service),
+          Effect.serviceOption(FSUtil.Service),
+          Effect.serviceOption(AgentFiles.Service),
+        ]).pipe(
+          Effect.map((found) => Option.all(found)),
+          instances.provide(session),
+          Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())),
+          Effect.catchCauseFilter(sandboxInitializationError, (error) => Effect.fail(error)),
+          Effect.result,
+        )
+        if (Result.isFailure(acquired)) {
+          yield* Effect.logWarning("Could not initialize sandbox for video recovery", {
+            sessionID: recovery.sessionID,
+            jobID: background.id,
+            error: acquired.failure,
+          })
+          return yield* recoverToolJob(background, recovery, "its sandbox could not be initialized")
+        }
+        const services = acquired.success
         if (Option.isNone(services)) return yield* recoverToolJob(background, recovery)
-        const [videos, blobs, fs, environment] = services.value
+        const [videos, blobs, fs, agentFiles] = services.value
         yield* VideoGenerateTool.track({
           jobs,
           sessions: notices,
           videos,
           blobs,
           fs,
-          files: environment.files,
+          files: agentFiles.files,
           scope,
           notificationID: background.notificationID,
           sessionID: recovery.sessionID,
@@ -269,6 +293,13 @@ export const layer = (options?: Options) =>
           Effect.map(Option.getOrUndefined),
           // The session's directory is gone: its commands are reported like any lost background work.
           Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(undefined)),
+          Effect.catchCauseFilter(sandboxInitializationError, (error) =>
+            Effect.logWarning("Could not initialize sandbox for shell recovery", {
+              sessionID,
+              location: session.location,
+              error,
+            }).pipe(Effect.as(undefined)),
+          ),
         )
       })
 

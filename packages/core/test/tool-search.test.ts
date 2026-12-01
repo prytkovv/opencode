@@ -6,6 +6,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { AgentFiles } from "@opencode/core/agent-files"
 import { Environment } from "@opencode/core/environment/index"
 import { FileSystem } from "@opencode/core/filesystem"
 import { Flag } from "@opencode/core/flag"
@@ -29,6 +30,8 @@ const searchToolsNode = makeLocationNode({
   name: "test/search-tool-plugins",
   layer: Layer.effectDiscard(Effect.all([registerToolPlugin(GlobTool.Plugin), registerToolPlugin(GrepTool.Plugin)])),
   deps: [
+    Ripgrep.agentNode,
+    AgentFiles.node,
     Config.node,
     Environment.node,
     FileAccess.node,

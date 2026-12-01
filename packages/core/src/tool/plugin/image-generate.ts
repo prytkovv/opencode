@@ -11,7 +11,8 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { toolFailure } from "../runtime.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
-import { Environment } from "../../environment/index.js"
+import { AgentFiles } from "../../agent-files.js"
+import { Sandbox } from "../../sandbox.js"
 import { FileAccess } from "../../file-access.js"
 import { Generate } from "../../generate.js"
 import { ImageNotice } from "../../image/notice.js"
@@ -72,7 +73,8 @@ export const Plugin = {
   id: "opencode.tool.image-generate",
   effect: Effect.fn("ImageGenerateTool.Plugin")(function* (ctx: Context) {
     const access = yield* FileAccess.Service
-    const environment = yield* Environment.Service
+    const environment = yield* AgentFiles.Service
+    const sandbox = yield* Sandbox.Service
     const generate = yield* Generate.Service
     const global = yield* Global.Service
     const http = yield* HttpClient.HttpClient
@@ -258,6 +260,10 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (sandbox.enabled && (sandbox.unavailable || !sandbox.scratch))
+                return yield* new ToolFailure({
+                  message: "Sandboxed image generation requires a supported local execution host.",
+                })
               const resolved = yield* resolveModel(input.model, context.sessionID, input.images !== undefined)
               const model = resolved.model
               const variant = resolved.variant
@@ -266,7 +272,12 @@ export const Plugin = {
               // The extension the image is saved with follows its real format, whatever the requested path ends in.
               const stem = target
                 ? target.absolute.slice(0, target.absolute.length - path.extname(target.absolute).length)
-                : path.join(global.tmp, "images", context.sessionID, `image_${Identifier.create(false)}`)
+                : path.join(
+                    sandbox.scratch ?? global.tmp,
+                    "images",
+                    context.sessionID,
+                    `image_${Identifier.create(false)}`,
+                  )
               const files = target?.environment.files ?? environment.files
 
               yield* permission.assert({
@@ -330,6 +341,7 @@ export const Plugin = {
                     ? permission.assert({ ...request, save: [FileAccess.always(actual)] })
                     : permission.assertNotDenied(request)
                 }
+                yield* environment.checkWrites([{ path: file, operation: "write", bytes: bytes.byteLength }])
                 yield* files.write(file, bytes)
                 return `Image request finished. Saved image: ${file} (${ref}).\nUse the read tool on this path to view the image.`
               }).pipe(

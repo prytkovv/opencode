@@ -1,3 +1,4 @@
+import { AgentFiles } from "@opencode/core/agent-files"
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
@@ -26,6 +27,7 @@ const patchToolNode = makeLocationNode({
   name: "test/patch-target-environment-plugin",
   layer: Layer.effectDiscard(registerToolPlugin(PatchTool.Plugin)),
   deps: [
+    AgentFiles.node,
     Tool.node,
     FileAccess.node,
     FileMutation.node,

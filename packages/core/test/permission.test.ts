@@ -18,6 +18,7 @@ import { Session } from "@opencode/core/session"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { ShellParse } from "@opencode/core/shell/parse"
+import { SandboxApproval } from "@opencode/core/sandbox/approval"
 import { Tool } from "@opencode/core/tool"
 import { Wildcard } from "@opencode/core/util/wildcard"
 import { eq } from "drizzle-orm"
@@ -36,8 +37,9 @@ const it = testEffect(
       SessionStore.node,
       PermissionSaved.node,
       Agent.node,
-      PluginHooks.node,
       Permission.node,
+      PluginHooks.node,
+      SandboxApproval.node,
     ]),
     [Location.node.replace(current)],
   ),
@@ -91,7 +93,7 @@ function assertion(input: Partial<Permission.AssertInput> = {}) {
   } satisfies Permission.AssertInput
 }
 
-function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
+function waitForRequest(input: Partial<Permission.AssertInput> = {}, sandboxedShell = false) {
   return Effect.gen(function* () {
     const value = assertion(input)
     const service = yield* Permission.Service
@@ -103,7 +105,11 @@ function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
       return request.id === value.id ? Deferred.succeed(asked, request).pipe(Effect.asVoid) : Effect.void
     })
     yield* Effect.addFinalizer(() => unsubscribe)
-    const fiber = yield* service.assert(value).pipe(Effect.forkScoped)
+    const assert =
+      sandboxedShell && (value.action === "shell" || value.action === "external_directory")
+        ? service.assertSandboxedShell({ ...value, action: value.action })
+        : service.assert(value)
+    const fiber = yield* assert.pipe(Effect.forkScoped)
     const request = yield* Deferred.await(asked)
     return { service, fiber, request }
   })
@@ -266,6 +272,282 @@ describe("Permission.isActionDenied", () => {
 })
 
 describe("Permission", () => {
+  it.effect("preserves explicit file approvals when the sandbox allows unmatched paths", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "read", resource: "confirm.txt", effect: "ask" },
+        { action: "read", resource: "blocked.txt", effect: "deny" },
+      ])
+      const permission = yield* Permission.Service
+      for (const [resource, effect] of [
+        ["unmatched.txt", "allow"],
+        ["confirm.txt", "ask"],
+        ["blocked.txt", "deny"],
+      ] as const) {
+        expect((yield* permission.ask(assertion({ resources: [resource], prompt: "skip" }))).effect).toBe(effect)
+      }
+    }),
+  )
+
+  it.effect("does not offer or use empty sandbox command grants", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const sessionID = Session.ID.make("ses_test")
+      const approvals = yield* SandboxApproval.Service
+      const command = { cwd: "/project", shell: "/bin/sh", tokens: ["git", "status"], prefix: ["git", "status"] }
+      const invalid = { ...command, prefix: [] }
+      yield* approvals.remember(sessionID, invalid)
+      expect(yield* approvals.allows(sessionID, command)).toBe(false)
+      const { request } = yield* waitForRequest({
+        action: "sandbox.exec",
+        prompt: "force",
+        sandboxCommand: invalid,
+      })
+      expect(request.save).toBeUndefined()
+    }),
+  )
+
+  it.effect("unattended rules cannot approve a sandbox escape or workspace move", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const permission = yield* Permission.Service
+      const unattended: Permission.Ruleset = [{ action: "*", resource: "*", effect: "allow" }]
+      for (const action of ["sandbox.exec", "sandbox.workspace"]) {
+        const result = yield* permission
+          .ask(assertion({ action, prompt: "force" }))
+          .pipe(Effect.provideService(Permission.Unattended, unattended))
+        expect(result.effect).toBe("deny")
+      }
+      expect(
+        (yield* permission.ask(assertion()).pipe(Effect.provideService(Permission.Unattended, unattended))).effect,
+      ).toBe("allow")
+      const command = { cwd: "/project", shell: "/bin/sh", tokens: ["git", "fetch"], prefix: ["git", "fetch"] }
+      const approvals = yield* SandboxApproval.Service
+      yield* approvals.remember(Session.ID.make("ses_test"), command)
+      expect(
+        (yield* permission
+          .ask(assertion({ action: "sandbox.exec", prompt: "force", sandboxCommand: command }))
+          .pipe(Effect.provideService(Permission.Unattended, unattended))).effect,
+      ).toBe("allow")
+      expect(yield* permission.list()).toEqual([])
+    }),
+  )
+
+  it.effect("session prefix memory survives permission teardown but not a fresh server layer", () =>
+    Effect.gen(function* () {
+      const approvals = yield* SandboxApproval.Service
+      const id = Session.ID.make("ses_prefix_lifetime")
+      const command = { cwd: "/project", shell: "/bin/sh", tokens: ["git", "fetch"], prefix: ["git", "fetch"] }
+      yield* approvals.remember(id, command)
+      expect(yield* approvals.allows(id, command)).toBe(true)
+      const permission = yield* Permission.Service
+      yield* permission.close
+      expect(yield* approvals.allows(id, command)).toBe(true)
+      expect(
+        yield* SandboxApproval.Service.use((fresh) => fresh.allows(id, command)).pipe(
+          Effect.provide(Layer.fresh(AppNodeBuilder.build(SandboxApproval.node))),
+        ),
+      ).toBe(false)
+    }),
+  )
+
+  it.effect("session escape grants apply only to the same command and preserve explicit denies", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "*", resource: "*", effect: "allow" }])
+      const command = {
+        cwd: "/project",
+        shell: "/bin/zsh",
+        tokens: ["npm", "install", "one"],
+        prefix: ["npm", "install", "one"],
+      }
+      const first = yield* waitForRequest({ action: "sandbox.exec", prompt: "force", sandboxCommand: command })
+      expect(first.request.save).toEqual(["npm install one"])
+      expect(
+        yield* first.service.reply({ requestID: first.request.id, reply: "always" }).pipe(Effect.flip),
+      ).toBeInstanceOf(Permission.InvalidReplyError)
+      expect(yield* first.service.get(first.request.id)).toBeDefined()
+      yield* first.service.reply({ requestID: first.request.id, reply: "always", saveSandboxPrefix: true })
+      yield* Fiber.join(first.fiber)
+      const check = (sandboxCommand: SandboxApproval.Command) =>
+        first.service.ask(
+          assertion({
+            id: Permission.ID.create(),
+            action: "sandbox.exec",
+            prompt: "force",
+            sandboxCommand,
+          }),
+        )
+      expect((yield* check(command)).effect).toBe("allow")
+      for (const changed of [
+        { ...command, tokens: ["npm", "install", "two"] },
+        { ...command, tokens: ["npm", "install", "one", "--save-dev"] },
+        { ...command, tokens: ["npm", "installation"] },
+        { ...command, tokens: ["npm", "uninstall", "one"] },
+        { ...command, cwd: "/other" },
+        { ...command, shell: "/bin/bash" },
+      ])
+        expect((yield* check(changed)).effect).toBe("ask")
+      expect(yield* PermissionSaved.Service.use((saved) => saved.list())).toEqual([])
+      const hooks = yield* PluginHooks.Service
+      const hook = yield* hooks.register("permission", "evaluate", (event) =>
+        Effect.sync(() => {
+          event.effect = "deny"
+        }),
+      )
+      expect((yield* check(command)).effect).toBe("deny")
+      yield* hook.dispose
+      yield* setRules([{ action: "sandbox.exec", resource: "*", effect: "deny" }])
+      expect((yield* check(command)).effect).toBe("deny")
+    }),
+  )
+
+  it.effect(
+    "a session grant releases matching concurrent requests but not other sessions, scopes or workspace moves",
+    () =>
+      Effect.gen(function* () {
+        yield* setup()
+        const command = {
+          cwd: "/project",
+          shell: "/bin/zsh",
+          tokens: ["git", "fetch", "origin"],
+          prefix: ["git", "fetch", "origin"],
+        }
+        const first = yield* waitForRequest({ action: "sandbox.exec", prompt: "force", sandboxCommand: command })
+        const second = yield* waitForRequest({
+          id: Permission.ID.create(),
+          action: "sandbox.exec",
+          prompt: "force",
+          sandboxCommand: command,
+        })
+        const otherID = Session.ID.make("ses_other_sandbox_grant")
+        yield* setup([], otherID)
+        const unrelated = yield* waitForRequest({
+          id: Permission.ID.create(),
+          sessionID: otherID,
+          action: "sandbox.exec",
+          prompt: "force",
+          sandboxCommand: command,
+        })
+        const workspace = yield* waitForRequest({
+          id: Permission.ID.create(),
+          action: "sandbox.workspace",
+          prompt: "force",
+        })
+        yield* first.service.reply({ requestID: first.request.id, reply: "always", saveSandboxPrefix: true })
+        yield* Fiber.join(first.fiber)
+        yield* Fiber.join(second.fiber)
+        expect((yield* first.service.list()).map((request) => request.id)).toEqual([
+          unrelated.request.id,
+          workspace.request.id,
+        ])
+        expect(
+          yield* first.service
+            .reply({ requestID: workspace.request.id, reply: "always", saveSandboxPrefix: true })
+            .pipe(Effect.flip),
+        ).toBeInstanceOf(Permission.InvalidReplyError)
+        yield* first.service.reply({ requestID: unrelated.request.id, reply: "once" })
+        yield* first.service.reply({ requestID: workspace.request.id, reply: "once" })
+        yield* Fiber.join(unrelated.fiber)
+        yield* Fiber.join(workspace.fiber)
+      }),
+  )
+
+  it.effect("ordinary API metadata and saved wildcard rules cannot fabricate a session escape grant", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "*", resource: "*", effect: "allow" }])
+      const request = yield* waitForRequest({
+        action: "sandbox.exec",
+        prompt: "force",
+        save: ["npm *"],
+        metadata: { command: "npm install", prefix: ["npm", "install"] },
+      })
+      expect(request.request.save).toBeUndefined()
+      expect(
+        yield* request.service
+          .reply({ requestID: request.request.id, reply: "always", saveSandboxPrefix: true })
+          .pipe(Effect.flip),
+      ).toBeInstanceOf(Permission.InvalidReplyError)
+      yield* request.service.reply({ requestID: request.request.id, reply: "once" })
+      yield* Fiber.join(request.fiber)
+    }),
+  )
+
+  it.effect("allows unmatched sandboxed shell commands while preserving explicit asks and denies", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "shell", resource: "rm *", effect: "ask" },
+        { action: "shell", resource: "touch *", effect: "deny" },
+        { action: "external_directory", resource: "/outside/*", effect: "ask" },
+      ])
+      const service = yield* Permission.Service
+      const input = { ...assertion(), action: "shell" as const, resources: ["pwd"] }
+      yield* service.assertSandboxedShell(input)
+      expect(yield* service.list()).toEqual([])
+      const denied = yield* Effect.flip(service.assertSandboxedShell({ ...input, resources: ["touch blocked"] }))
+      expect(denied).toBeInstanceOf(Permission.BlockedError)
+
+      for (const request of [
+        { action: "shell", resources: ["pwd", "rm draft"] },
+        { action: "external_directory", resources: ["/outside/*"] },
+      ]) {
+        const pending = yield* waitForRequest(request, true)
+        expect(pending.request).toMatchObject(request)
+        yield* service.reply({ requestID: pending.request.id, reply: "once" })
+        yield* Fiber.join(pending.fiber)
+      }
+    }),
+  )
+
+  it.effect("forced escalation requires a fresh approval despite wildcard and saved allows", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "*", resource: "*", effect: "allow" }])
+      const saved = yield* PermissionSaved.Service
+      yield* saved.add({ projectID: Project.ID.global, action: "sandbox.exec", resources: ["*"] })
+      const first = yield* waitForRequest({ action: "sandbox.exec", prompt: "force", save: ["*"] })
+      expect(first.request.save).toBeUndefined()
+      expect(
+        yield* first.service.reply({ requestID: first.request.id, reply: "always" }).pipe(Effect.flip),
+      ).toBeInstanceOf(Permission.InvalidReplyError)
+      yield* first.service.reply({ requestID: first.request.id, reply: "once" })
+      yield* Fiber.join(first.fiber)
+      const second = yield* waitForRequest({ action: "sandbox.exec", prompt: "force" })
+      expect(yield* second.service.list()).toHaveLength(1)
+      yield* second.service.reply({ requestID: second.request.id, reply: "once" })
+      yield* Fiber.join(second.fiber)
+    }),
+  )
+
+  it.effect("unrelated saved approvals cannot release a pending escalation", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "read", resource: "*", effect: "ask" },
+      ])
+      const escalation = yield* waitForRequest({ action: "sandbox.exec", prompt: "force" })
+      const read = yield* waitForRequest({ id: Permission.ID.create("per_read"), action: "read", save: ["*"] })
+      yield* read.service.reply({ requestID: read.request.id, reply: "always" })
+      yield* Fiber.join(read.fiber)
+      expect((yield* read.service.list()).map((item) => item.id)).toEqual([escalation.request.id])
+      yield* escalation.service.reply({
+        requestID: escalation.request.id,
+        reply: "reject",
+        message: "Stay in the workspace.",
+      })
+      expect(yield* Fiber.join(escalation.fiber).pipe(Effect.flip)).toBeInstanceOf(Permission.CorrectedError)
+    }),
+  )
+
+  it.effect("escalation force does not override an explicit deny", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "sandbox.exec", resource: "*", effect: "deny" }])
+      const service = yield* Permission.Service
+      expect(
+        yield* service.assert(assertion({ action: "sandbox.exec", prompt: "force" })).pipe(Effect.flip),
+      ).toBeInstanceOf(Permission.BlockedError)
+      expect(yield* service.list()).toEqual([])
+    }),
+  )
+
   it.effect("returns the evaluated effect and only queues prompts", () =>
     Effect.gen(function* () {
       yield* setup([{ action: "read", resource: "*", effect: "allow" }])

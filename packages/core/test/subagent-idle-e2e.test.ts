@@ -1,3 +1,4 @@
+import { Sandbox } from "@opencode/core/sandbox"
 import { describe, expect } from "bun:test"
 import path from "path"
 import { LanguageModel } from "@opencode/ai/effect"
@@ -63,6 +64,7 @@ const pluginSupervisor = makeLocationNode({
     }),
   ),
   deps: [
+    Sandbox.node,
     Agent.node,
     Config.node,
     Environment.node,

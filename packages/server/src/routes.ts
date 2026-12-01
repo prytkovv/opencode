@@ -24,6 +24,7 @@ import { Instance } from "@opencode/core/instance/service"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { ShellSelect } from "@opencode/core/shell/select"
+import { Sandbox } from "@opencode/core/sandbox"
 import { Shell } from "@opencode/core/shell"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
@@ -115,6 +116,7 @@ const applicationServiceNodes = [
   // The home's key, which the link's handshake signs with.
   Identity.node,
   FileWatch.node,
+  Sandbox.settingsNode,
   PushList.node,
   PushSender.node,
   PushWatcher.node,
@@ -205,6 +207,7 @@ function makeRoutes(
       }),
     ),
     ShellSelect.node.replace(ShellSelect.configured({ gitbash: options.windows?.gitbash })),
+    Sandbox.settingsNode.replace(Sandbox.settingsConfigured(options.sandbox, options.database?.path)),
     Mcp.node.replace(
       Mcp.configured({
         clientInfo: {

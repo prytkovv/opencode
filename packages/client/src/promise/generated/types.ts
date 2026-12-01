@@ -2771,6 +2771,15 @@ export type ConfigEntry =
           }
         }
         experimental?: {
+          sandbox?: {
+            enabled?: boolean
+            approval?: "on-request" | "never"
+            full_disk_read?: boolean
+            allow_root_git_writes?: boolean
+            linux?: { binary?: string }
+            readable_roots?: Array<string>
+            writable_roots?: Array<string>
+          }
           portable_shell_scanner?: boolean
           codemode_vm?: boolean
           all_flags?: boolean
@@ -4598,6 +4607,9 @@ export type PermissionReplyInput = {
   readonly requestID: string
   readonly decision: "once" | "always" | "reject"
   readonly message?: string | undefined
+  readonly experimental?:
+    | { readonly acknowledgeSandbox?: boolean | undefined; readonly saveSandboxPrefix?: boolean | undefined }
+    | undefined
 }
 
 export type PermissionReplyOutput = void
@@ -5225,6 +5237,18 @@ export type DebugLocationListOutput = Array<LocationPublicRef>
 export type DebugLocationEvictInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
 export type DebugLocationEvictOutput = void
+
+export type ExperimentalSandboxStatusInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+
+export type ExperimentalSandboxStatusOutput = {
+  active: boolean
+  reads: "unrestricted" | "restricted" | "broad"
+  escalation: "on-request" | "never" | "disabled"
+  writableRoots: Array<string>
+  readableRoots: Array<string>
+}
 
 export type ExperimentalMigrationV1StatusOutput =
   | { status: "required" | "completed" }

@@ -14,6 +14,7 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import type { LocationServices } from "@opencode/core/location-services"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
+import { Sandbox } from "@opencode/core/sandbox"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
@@ -26,6 +27,7 @@ import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
 import { BlobStore } from "@opencode/core/blob-store"
+import { AgentFiles } from "@opencode/core/agent-files"
 import { Environment } from "@opencode/core/environment/index"
 import { VideoGeneration } from "@opencode/core/video-generation"
 import { VideoID } from "@opencode/schema/generate"
@@ -37,6 +39,7 @@ import { ID } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { daemonShells } from "./fixture/shell-daemon"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Logger, Schedule, Scope, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 
@@ -1113,10 +1116,14 @@ describe("SessionRestart background recovery", () => {
         wait: (id) => Effect.sync(() => waited.push(id)).pipe(Effect.as({ id, status: "completed", blobs: [blob] })),
         cancel: () => Effect.die("unused"),
       })
-      const driver = Environment.makeMemoryDriver()
-      const files = Environment.makeFiles(driver)
+      const hostFiles = Environment.makeFiles(Environment.makeMemoryDriver())
+      const files = Environment.makeFiles(Environment.makeMemoryDriver())
       const location = Layer.mergeAll(
-        Layer.succeed(Environment.Service, Environment.make(Environment.localID, driver)),
+        Layer.succeed(Environment.Service, {
+          ...Environment.make(Environment.localID, Environment.makeMemoryDriver()),
+          files: hostFiles,
+        }),
+        Layer.succeed(AgentFiles.Service, { sandboxed: true, files, checkWrites: () => Effect.void }),
         Layer.succeed(VideoGeneration.Service, videos),
         Layer.succeedContext(storage),
       )
@@ -1134,8 +1141,119 @@ describe("SessionRestart background recovery", () => {
       ])
       expect(waited).toEqual([videoID])
       expect((yield* files.read("/tmp/running.mp4")).bytes).toEqual(Uint8Array.of(1, 2, 3))
+      expect(yield* Environment.exists(hostFiles, "/tmp/running.mp4")).toBe(false)
     }),
   )
+
+  it.effect("reports shell and video jobs lost when sandbox initialization fails and recovers later jobs", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const jobs = yield* Job.Service
+      const store = yield* SessionStore.Service
+      const shellSession = Session.ID.make("ses_background_shell_unavailable")
+      const videoSession = Session.ID.make("ses_background_video_unavailable")
+      const imageSession = Session.ID.make("ses_background_image_independent")
+      yield* seedSessions(database, [shellSession], { time_suspended: Date.now() })
+      yield* seedSessions(database, [videoSession, imageSession])
+      const shellJobID = "call-shell-unavailable"
+      const shellID = "sh_unavailable"
+      yield* seedShellCall(bus, shellSession, shellJobID)
+      yield* seedBackground(jobs, shellSession, [{ id: shellJobID, shellID, command: "work" }])
+
+      yield* TestClock.adjust("1 millis")
+      const videoID = VideoID.create()
+      const videoPath = "/tmp/running.mp4"
+      yield* jobs.start({
+        id: videoID,
+        type: "generate_video",
+        recovery: { kind: "video", sessionID: videoSession, path: videoPath, videoID },
+        background: true,
+        run: Effect.never,
+      })
+      yield* TestClock.adjust("1 millis")
+      const imageID = "image_independent"
+      yield* jobs.start({
+        id: imageID,
+        type: "generate_image",
+        recovery: { kind: "image", sessionID: imageSession, path: "/tmp/done.png", model: "test/painter" },
+        background: true,
+        run: Effect.succeed("Saved image: /tmp/done.png."),
+      })
+      yield* jobs.wait({ id: imageID })
+
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const restarted = yield* Job.make.pipe(Scope.provide(scope))
+      expect((yield* restarted.pendingBackground).map((job) => job.id)).toEqual([shellJobID, videoID, imageID])
+      const sandbox = Layer.effect(
+        Sandbox.Service,
+        Effect.fail(new Sandbox.UnavailableError({ message: "Sandbox workspace check failed" })).pipe(Effect.orDie),
+      )
+      // Exercise unsettled shell-call recovery without trying to resume the owner at the broken Location.
+      const context = yield* buildExecution(scope, () => Effect.void, { maxAttempts: 0 }, restarted, undefined, sandbox)
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+
+      expect(yield* SessionInbox.list(database.db, shellSession)).toMatchObject([
+        {
+          type: "synthetic",
+          payload: {
+            text: expect.stringContaining("Command cancelled because the server restarted"),
+            metadata: { source: "shell", jobID: shellJobID, shellID, state: "cancelled" },
+          },
+        },
+      ])
+      expect(yield* shellCallState(store, shellSession)).toMatchObject({ status: "running" })
+      expect(yield* SessionInbox.list(database.db, videoSession)).toMatchObject([
+        {
+          type: "synthetic",
+          payload: {
+            text: expect.stringContaining("its sandbox could not be initialized."),
+            metadata: { source: "generate_video", jobID: videoID, state: "cancelled", path: videoPath },
+          },
+        },
+      ])
+      expect(yield* SessionInbox.list(database.db, imageSession)).toMatchObject([
+        { type: "synthetic", payload: { metadata: { source: "generate_image", jobID: imageID, state: "completed" } } },
+      ])
+      expect(yield* restarted.pendingBackground).toEqual([])
+    }),
+  )
+
+  for (const [label, additionalCause] of [
+    ["an unrelated defect", Cause.die(new Error("Location service bug"))],
+    ["an interruption", Cause.interrupt()],
+  ] as const) {
+    it.effect(`preserves ${label} alongside a sandbox failure during video recovery`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const jobs = yield* Job.Service
+        const sessionID = Session.ID.make("ses_background_video_boot_failure")
+        yield* seedSessions(database, [sessionID])
+        const videoID = VideoID.create()
+        yield* jobs.start({
+          id: videoID,
+          type: "generate_video",
+          recovery: { kind: "video", sessionID, path: "/tmp/running.mp4", videoID },
+          background: true,
+          run: Effect.never,
+        })
+
+        const scope = yield* Scope.fork(yield* Effect.scope)
+        const restarted = yield* Job.make.pipe(Scope.provide(scope))
+        const cause = Cause.combine(
+          Cause.die(new Sandbox.UnavailableError({ message: "Sandbox workspace check failed" })),
+          additionalCause,
+        )
+        const sandbox = Layer.effect(Sandbox.Service, Effect.failCause(cause))
+        const context = yield* buildExecution(scope, () => Effect.void, undefined, restarted, undefined, sandbox)
+        const exit = yield* Effect.exit(Context.get(context, SessionRestart.Service).resumeSuspendedSessions)
+
+        expect(Exit.isFailure(exit) && exit.cause.reasons).toMatchObject(cause.reasons)
+        expect(yield* SessionInbox.list(database.db, sessionID)).toEqual([])
+        expect((yield* restarted.pendingBackground).map((job) => job.id)).toEqual([videoID])
+      }),
+    )
+  }
 
   for (const delivered of [false, true]) {
     it.effect(`does not duplicate a shell notification already ${delivered ? "delivered" : "admitted"}`, () =>

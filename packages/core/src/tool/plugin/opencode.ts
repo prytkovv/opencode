@@ -12,6 +12,7 @@ import { toolFailure } from "../runtime.js"
 import { FileAccess } from "../../file-access.js"
 import { Git } from "../../git.js"
 import { Permission } from "../../permission.js"
+import { Sandbox } from "../../sandbox.js"
 import { Worktree } from "../../worktree.js"
 
 export const RenameInput = Schema.Struct({
@@ -99,8 +100,17 @@ export const Plugin = {
   effect: Effect.fn("OpenCodeTools.Plugin")(function* (ctx: Context) {
     const access = yield* FileAccess.Service
     const permission = yield* Permission.Service
+    const sandbox = yield* Sandbox.Service
     const hook = (event: SessionHooks["context"]) =>
       Effect.sync(() => {
+        if (sandbox.enabled) {
+          event.system.push(
+            SystemPart.make(
+              "Changing a session's workspace and creating or removing worktrees are unavailable to agent tools while sandboxing is enabled.",
+            ),
+          )
+          return
+        }
         const text =
           "execute" in event.tools
             ? "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory."
@@ -148,6 +158,10 @@ export const Plugin = {
           options: { namespace: "opencode.session", codemode: { pinned: true } },
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (sandbox.enabled)
+                return yield* new Sandbox.UnavailableError({
+                  message: "Agent-driven session moves are unavailable while sandboxing is enabled.",
+                })
               const sessionID = input.sessionID ?? context.sessionID
               const session = yield* ctx.session.get({ sessionID })
               const directory = AbsolutePath.make(
@@ -183,12 +197,19 @@ export const Plugin = {
           output: Worktree.Info,
           options: { namespace: "opencode", codemode: { pinned: true } },
           execute: (input) =>
-            ctx.worktree.create({ projectID: ctx.location.project.id, name: input.name }).pipe(
-              Effect.map((output) => ({ output, content: `Created worktree in ${output.directory}.` })),
-              Effect.mapError(
-                (error) => new ToolFailure({ message: `Unable to create worktree ${input.name}`, error }),
-              ),
-            ),
+            sandbox.enabled
+              ? Effect.fail(
+                  new ToolFailure({
+                    message:
+                      "Worktree creation is unavailable while sandboxing is enabled. Use the shell tool with sandbox_permissions=require_escalated and a justification.",
+                  }),
+                )
+              : ctx.worktree.create({ projectID: ctx.location.project.id, name: input.name }).pipe(
+                  Effect.map((output) => ({ output, content: `Created worktree in ${output.directory}.` })),
+                  Effect.mapError(
+                    (error) => new ToolFailure({ message: `Unable to create worktree ${input.name}`, error }),
+                  ),
+                ),
         })
         draft.add({
           name: "worktree_list",
@@ -211,6 +232,11 @@ export const Plugin = {
           options: { namespace: "opencode", codemode: { pinned: true }, permission: "edit" },
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (sandbox.enabled)
+                return yield* new ToolFailure({
+                  message:
+                    "Worktree removal is unavailable while sandboxing is enabled. Use the shell tool with sandbox_permissions=require_escalated and a justification.",
+                })
               // Removing a worktree deletes files, so it requires the same approval as editing them.
               const target = yield* access.resolve({ path: input.directory, kind: "directory" })
               yield* permission.assert({

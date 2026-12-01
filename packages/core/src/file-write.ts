@@ -4,6 +4,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import { Bom } from "@opencode/util/bom"
 import { Context, Effect, Layer } from "effect"
+import { AgentFiles } from "./agent-files.js"
 import { Environment } from "./environment/index.js"
 import { FileAccess } from "./file-access.js"
 import { FileMutation } from "./file-mutation.js"
@@ -54,6 +55,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Fi
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    const agentFiles = yield* AgentFiles.Service
     const access = yield* FileAccess.Service
     const fileMutation = yield* FileMutation.Service
     const formatter = yield* Formatter.Service
@@ -62,6 +64,7 @@ const layer = Layer.effect(
     const target = Effect.fn("FileWrite.target")(function* (file: string, context: FileAccess.Invocation) {
       const target = yield* access.resolve({ path: file, kind: "file" })
       yield* access.authorizeExternal([target], context)
+      yield* agentFiles.checkWrites([{ path: target.absolute, operation: "write" }])
       return target
     })
 
@@ -72,6 +75,7 @@ const layer = Layer.effect(
     ) {
       yield* permission.assert({
         action: "edit",
+        prompt: agentFiles.sandboxed ? "skip" : undefined,
         resources: [target.resource],
         save: [FileAccess.always(target)],
         metadata: preview ? { files: [preview] } : undefined,
@@ -80,6 +84,9 @@ const layer = Layer.effect(
     })
 
     const commit = Effect.fn("FileWrite.commit")(function* (target: FileAccess.Target, content: string) {
+      yield* agentFiles.checkWrites([
+        { path: target.absolute, operation: "write", bytes: new TextEncoder().encode(content).length },
+      ])
       const written = yield* fileMutation.writeTextPreservingBom({ target, content })
       if (!(yield* formatter.file(target))) return written
       return {
@@ -106,5 +113,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [FileAccess.node, FileMutation.node, Formatter.node, Permission.node],
+  deps: [AgentFiles.node, FileAccess.node, FileMutation.node, Formatter.node, Permission.node],
 })

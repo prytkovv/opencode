@@ -6,6 +6,8 @@ import { ToolFailure } from "@opencode/ai/effect"
 import { Effect, Schema } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Flag } from "../../flag.js"
+import { Location } from "../../location.js"
+import { AgentFiles } from "../../agent-files.js"
 import { FileAccess } from "../../file-access.js"
 import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Permission } from "../../permission.js"
@@ -45,6 +47,8 @@ const description = (codemode: boolean) =>
 export const Plugin = {
   id: "opencode.tool.read",
   effect: Effect.fn("ReadTool.Plugin")(function* (ctx: Context) {
+    const location = yield* Location.Service
+    const agentFiles = yield* AgentFiles.Service
     const access = yield* FileAccess.Service
     const permission = yield* Permission.Service
     const skills = yield* Skill.Service
@@ -76,7 +80,7 @@ export const Plugin = {
                 const skill = yield* skills.get(id)
                 if (!skill || Skill.locate(skill)._tag !== "virtual")
                   return yield* new ToolFailure({ message: `File not found: ${input.path}` })
-                const files = [Skill.manifest, ...((yield* skills.files(id)) ?? [])]
+                const files = [Skill.manifest, ...(agentFiles.sandboxed ? [] : ((yield* skills.files(id)) ?? []))]
                 yield* permission.assert({
                   action: "skill",
                   ...(yield* skills.approval(skill.id)),
@@ -167,6 +171,29 @@ export const Plugin = {
                 // Discovery walks this server's files, so it follows only a target on the Location's own environment.
                 // A cwd on a paired machine brings its instructions with it in a later change.
                 if (result.target.environment.id !== environment.id) return
+                if (agentFiles.sandboxed) {
+                  const start =
+                    result.content.type === "directory" ? result.target.absolute : dirname(result.target.absolute)
+                  const candidates: string[] = []
+                  for (
+                    let directory = start;
+                    directory !== location.directory && FSUtil.contains(location.directory, directory);
+                    directory = dirname(directory)
+                  ) {
+                    candidates.push(join(directory, "AGENTS.md"))
+                  }
+                  yield* sessionInstructions.load({
+                    sessionID: context.sessionID,
+                    paths: candidates,
+                    read: (file) =>
+                      access.authorizeRead(file, context).pipe(
+                        Effect.flatMap((target) => agentFiles.files.read(target.absolute)),
+                        Effect.map((result) => new TextDecoder().decode(result.bytes)),
+                        Effect.orElseSucceed(() => undefined),
+                      ),
+                  })
+                  return
+                }
                 const resolved = yield* fs.resolve(result.target.absolute)
                 const root = yield* fs.resolve(workingDirectory.absolute)
                 // The Location and its ancestors are already supplied by initial instructions,
@@ -211,7 +238,7 @@ export const Plugin = {
                   error instanceof ReadToolFileSystem.PathKindError ||
                   error instanceof ReadToolFileSystem.DirectoryOffsetError
                     ? error.message
-                    : `Unable to read ${input.path}`
+                    : `Unable to read ${input.path}${agentFiles.sandboxed ? `. ${AgentFiles.guidance}` : ""}`
                 return new ToolFailure({ message, error })
               }),
             )

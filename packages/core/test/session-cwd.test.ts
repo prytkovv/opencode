@@ -3,6 +3,8 @@ import { eq } from "drizzle-orm"
 import { Effect, Fiber, Layer } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { AgentFiles } from "@opencode/core/agent-files"
+import { Sandbox } from "@opencode/core/sandbox"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -160,6 +162,8 @@ const toolPlugins = makeLocationNode({
   ),
   deps: [
     Agent.node,
+    AgentFiles.node,
+    Sandbox.node,
     Bus.node,
     Config.node,
     Environment.node,
