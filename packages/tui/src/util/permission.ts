@@ -1,5 +1,6 @@
 import { Locale } from "./locale"
 import { canonicalToolName, finiteNumber, webSearchProviderLabel } from "./tool-display"
+import { stringWidth } from "./string-width"
 
 type Dict = Record<string, unknown>
 
@@ -7,6 +8,7 @@ export type PermissionPresentation = {
   icon: string
   title: string
   lines: string[]
+  sandboxDetails?: { directory?: string; reason?: string; scope: string[] }
   diff?: string
   patch?: string
   file?: string
@@ -20,6 +22,10 @@ export type PermissionPresentationInput = {
   toolMetadata?: unknown
 }
 
+export function isSandboxPermission(action: string) {
+  return action === "sandbox.exec" || action === "sandbox.workspace"
+}
+
 export function permissionPresentation(
   source: PermissionPresentationInput,
   formatPath: (value: string) => string = (value) => value,
@@ -28,6 +34,35 @@ export function permissionPresentation(
   const input = normalizeInput(action, source.input)
   const metadata = { ...dict(source.toolMetadata), ...dict(source.metadata) }
   const resources = source.resources.filter((item): item is string => typeof item === "string")
+
+  if (source.action === "sandbox.workspace") {
+    return {
+      icon: "→",
+      title: "Change sandbox workspace",
+      lines: [
+        `Directory: ${formatPath(text(metadata.directory) || resources[0] || "")}`,
+        `Session: ${text(metadata.targetSessionID)}`,
+        "This changes the filesystem boundary for future commands and built-in file tools in that session.",
+        "Changing it again requires another approval.",
+      ],
+    }
+  }
+
+  if (source.action === "sandbox.exec") {
+    return {
+      icon: "#",
+      title: "Run command outside the sandbox",
+      lines: [`$ ${text(metadata.command) || text(input.command) || resources[0] || ""}`],
+      sandboxDetails: {
+        ...(text(metadata.cwd) ? { directory: formatPath(text(metadata.cwd)) } : {}),
+        ...(text(metadata.justification) ? { reason: text(metadata.justification) } : {}),
+        scope: [
+          "This command and its descendants will run with your account's filesystem and network access.",
+          "Approval applies to this invocation only.",
+        ],
+      },
+    }
+  }
 
   if (action === "edit") {
     const file = text(input.path) || resources[0] || ""
@@ -151,17 +186,66 @@ function wildcardDirectory(value: string) {
   return prefix.replace(/[\\/]+$/, "")
 }
 
-export function permissionAlwaysLines(input: { action: string; save?: ReadonlyArray<string> }): string[] {
+export function permissionAlwaysLines(input: {
+  action: string
+  save?: ReadonlyArray<string>
+  metadata?: unknown
+}): string[] {
   const save = input.save ?? []
+  if (input.action === "sandbox.exec") {
+    const metadata = dict(input.metadata)
+    return [
+      ...save.map((item) => `Session command: ${item}`),
+      `Directory: ${text(metadata.cwd)}`,
+      ...sandboxSessionScope,
+    ]
+  }
   if (save.length === 1 && save[0] === "*") {
     return [`This will always allow ${input.action} for this project.`]
   }
   return ["This will always allow the following patterns for this project.", ...save.map((item) => `- ${item}`)]
 }
 
-export function permissionOptionLabel(option: "once" | "always" | "reject" | "confirm" | "cancel") {
+export const sandboxSessionScope = [
+  "The same command and arguments may run outside the sandbox for this session.",
+  "The shell and directory must match. The command and its descendants run with your account's filesystem and network access.",
+  "Other sessions and subagents are not approved. The grant expires when the server restarts.",
+]
+
+/** Conservatively reserve space for word-wrapped approval details before rendering them. */
+export function permissionDetailsOverflow(lines: readonly string[], width: number, height: number, reserved: number) {
+  const columns = Math.max(1, width - 8)
+  let rows = reserved
+  for (const line of lines) {
+    for (const part of line.split("\n")) {
+      let used = 0
+      rows++
+      for (const token of part.match(/\s+|\S+/gu) ?? []) {
+        const length = stringWidth(token.replace(/\t/g, "        "))
+        if (/^\s+$/u.test(token)) {
+          rows += Math.floor((used + length) / columns)
+          used = (used + length) % columns
+          continue
+        }
+        if (used && used + length > columns) {
+          rows++
+          used = 0
+        }
+        if (length > columns) {
+          rows += Math.floor((length - 1) / columns)
+          used = ((length - 1) % columns) + 1
+        } else {
+          used += length
+        }
+      }
+    }
+  }
+  return rows > height
+}
+
+export function permissionOptionLabel(option: "once" | "always" | "reject" | "confirm" | "cancel", action?: string) {
   if (option === "once") return "Allow once"
-  if (option === "always") return "Always allow"
+  if (option === "always") return action === "sandbox.exec" ? "Allow for session" : "Always allow"
   if (option === "reject") return "Reject"
   if (option === "confirm") return "Confirm"
   return "Cancel"

@@ -304,7 +304,12 @@ export const Plugin = {
                 Effect.catchTag("Environment.WrongKind", (error) =>
                   error.actual === "directory"
                     ? Effect.fail(new ToolFailure({ message: `Path is a directory, not a file: ${input.path}` }))
-                    : Effect.fail(new ToolFailure({ message: `Unable to edit ${input.path}`, error })),
+                    : Effect.fail(
+                        new ToolFailure({
+                          message: `Unable to edit ${input.path}`,
+                          error,
+                        }),
+                      ),
                 ),
               )
               const source = original.text

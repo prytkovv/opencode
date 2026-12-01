@@ -6,6 +6,7 @@ import { Agent } from "../agent.js"
 import { Environment } from "../environment/index.js"
 import { FileAccess } from "../file-access.js"
 import { Permission } from "../permission.js"
+import { Sandbox } from "../sandbox.js"
 import { Plugin } from "../plugin/service.js"
 import type { SessionSchema } from "../session/schema.js"
 import { Shell } from "../shell.js"
@@ -65,17 +66,19 @@ export const start = Effect.fnUntraced(function* (
 ) {
   yield* Plugin.awaitActivation
   const shell = yield* Shell.Service
+  const sandbox = yield* Sandbox.Service
   const select = yield* ShellSelect.Service
   const program = yield* select.resolve({ priority: "compat" })
   const info = yield* shell.create(
     { command: action.command, cwd: directory, shell: program, metadata: { sessionID: owner.id } },
     (input) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         // Hooks can set the environment, but the stored command and its working directory are fixed.
         input.command = action.command
         input.cwd = directory
         input.shell = program
         input.timeout = 0
+        if (sandbox.enabled) return yield* sandbox.prepare(input, false)
       }),
   )
   return shell.result(info).pipe(Effect.onInterrupt(() => shell.stop(info.id, "killed").pipe(Effect.ignore)))

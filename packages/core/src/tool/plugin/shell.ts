@@ -1,6 +1,7 @@
 export * as ShellTool from "./shell.js"
 
-import { ToolFailure } from "@opencode/ai/effect"
+import type { SessionHooks } from "@opencode/plugin/effect/session"
+import { SystemPart, ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
@@ -22,6 +23,9 @@ import { Shell } from "../../shell.js"
 import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
+import { Sandbox } from "../../sandbox.js"
+import { SandboxDiagnostics } from "../../sandbox/diagnostics.js"
+import { SandboxApproval } from "../../sandbox/approval.js"
 import { toolFailure } from "../runtime.js"
 
 export const name = "shell"
@@ -40,7 +44,7 @@ const OS =
       : process.platform === "linux"
         ? "Linux"
         : process.platform
-const description = (shell?: string, codeMode = false) =>
+const description = (shell?: string, codeMode = false, sandbox = false, fullDiskRead = false) =>
   [
     "Execute a shell command and return its output.",
     ...(shell ? [`Commands run on ${OS} using ${shell}.`] : []),
@@ -52,6 +56,16 @@ const description = (shell?: string, codeMode = false) =>
     // Code Mode has no background parameter.
     ...(codeMode ? [] : ["Background commands return immediately, and you will be notified when they complete."]),
     "The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
+    ...(sandbox
+      ? [
+          "Commands run in an OS sandbox: only the workspace and configured roots are writable, and network access is blocked.",
+          fullDiskRead
+            ? "Filesystem reads are allowed across the disk except for protected credentials and OpenCode state."
+            : "Filesystem reads are restricted to the workspace, system runtime, and configured readable roots.",
+          "Built-in read, write, edit, patch, glob, and grep also use this filesystem policy. Other host integrations have separate permissions.",
+          "If a command is blocked, inspect its output and request a new invocation with sandbox_permissions=require_escalated and a justification when necessary. It may have partially completed; do not blindly retry.",
+        ]
+      : []),
   ].join(" ")
 
 const timeoutInput = (foreground: number) =>
@@ -61,6 +75,13 @@ const timeoutInput = (foreground: number) =>
 
 export const Input = Schema.Struct({
   command: Schema.String.annotate({ description: "Shell command string to execute" }),
+  sandbox_permissions: Schema.optionalKey(Schema.Literals(["use_default", "require_escalated"])).annotate({
+    description:
+      "Use the server's sandbox by default. Request require_escalated to ask the user to run this single command outside it.",
+  }),
+  justification: Schema.optionalKey(Schema.String).annotate({
+    description: "Required when requesting escalation: explain why this command needs to run outside the sandbox.",
+  }),
   workdir: Schema.optionalKey(Schema.String).annotate({
     description:
       "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
@@ -72,10 +93,18 @@ export const Input = Schema.Struct({
   }),
 })
 
-const CodeModeInput = Schema.Struct({
-  ...Struct.omit(Input.fields, ["background"]),
-  timeout: timeoutInput(CODE_MODE_TIMEOUT_MS),
+const StockInput = Schema.Struct({
+  command: Input.fields.command,
+  workdir: Input.fields.workdir,
+  timeout: Input.fields.timeout,
+  background: Input.fields.background,
 })
+
+const codeModeInput = (sandbox: boolean) =>
+  Schema.Struct({
+    ...Struct.omit((sandbox ? Input : StockInput).fields, ["background"]),
+    timeout: timeoutInput(CODE_MODE_TIMEOUT_MS),
+  })
 
 const StructuredOutput = Schema.Struct({
   shellID: Schema.optionalKey(Schema.String).annotate({
@@ -197,12 +226,21 @@ const notify = Effect.fnUntraced(function* (
 })
 
 // Waits for the command to end and reads what it printed.
-const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: ShellSchema.Info) {
+const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: ShellSchema.Info, sandboxed = false) {
   const result = yield* shell.result(info)
   if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
   const completed = result.info.time.completed ?? (yield* Clock.currentTimeMillis)
+  const output = ShellResult.output(result)
+  const hint =
+    sandboxed &&
+    !output.timeout &&
+    result.info.status !== "killed" &&
+    (output.exit !== 0 || output.signal !== undefined)
+      ? SandboxDiagnostics.hint(output.output)
+      : undefined
   return {
-    ...ShellResult.output(result),
+    ...output,
+    output: hint ? `${output.output}\n\n${hint}` : output.output,
     status: "completed" as const,
     wallTimeSeconds: wallTimeSeconds(result.info.time, completed),
     ...(result.capture.truncated ? { outputPath: result.info.file } : {}),
@@ -219,6 +257,7 @@ const startJob = Effect.fnUntraced(function* (
     readonly background?: boolean
     readonly notificationID?: SessionMessage.ID
     readonly timeout?: () => number
+    readonly sandboxed?: boolean
   },
 ) {
   const info = input.info
@@ -237,7 +276,7 @@ const startJob = Effect.fnUntraced(function* (
     },
     ...(input.notificationID ? { notificationID: input.notificationID } : {}),
     background: input.background,
-    run: finished(shell, info).pipe(
+    run: finished(shell, info, input.sandboxed).pipe(
       Effect.tap((output) => Deferred.succeed(settled, output)),
       Effect.map((output) => resultMessages(output, input.timeout?.()).join("\n\n")),
       // Interrupting the job (its registry closing) stops the command too, unless the server is handing its daemon
@@ -314,6 +353,7 @@ export const Plugin = {
     const shellSelect = yield* ShellSelect.Service
     const compatibleShell = shellSelect.resolve({ priority: "compat" })
     const permission = yield* Permission.Service
+    const sandbox = yield* Sandbox.Service
     const flags = yield* Flag.Service
 
     const prepare = Effect.fn("ShellTool.prepare")(function* (
@@ -349,9 +389,20 @@ export const Plugin = {
       })
       yield* Effect.forEach(
         requests,
-        (request) => permission.assert({ ...request, ...Permission.invocation(context) }),
+        (request) => {
+          const input = { ...request, ...Permission.invocation(context) }
+          return sandbox.enabled && (request.action === "shell" || request.action === "external_directory")
+            ? permission.assertSandboxedShell({ ...input, action: request.action })
+            : permission.assert(input)
+        },
         { discard: true },
       )
+      if (sandbox.enabled && !requests.some((request) => request.action === name))
+        yield* permission.assertSandboxedShell({
+          action: name,
+          resources: [invocation.command],
+          ...Permission.invocation(context),
+        })
       // Approval can outlive the directory, so validate immediately before spawning.
       const workdir = yield* Environment.typeFollowing(target.environment.files, target.absolute).pipe(
         Effect.catchTag("Environment.NotFound", () =>
@@ -418,15 +469,25 @@ export const Plugin = {
             ? {
                 codemode: {
                   pinned: true,
-                  description: description(shellName, true),
-                  input: CodeModeInput,
+                  description: description(shellName, true, sandbox.enabled, sandbox.fullDiskRead),
+                  input: codeModeInput(sandbox.enabled),
                 },
               }
             : { codemode: false },
-          description: description(shellName),
-          input: Input,
+          description: description(shellName, false, sandbox.enabled, sandbox.fullDiskRead),
+          input: sandbox.enabled ? Input : StockInput,
           output: StructuredOutput,
           execute: (input, context) => {
+            if (sandbox.unavailable) return Effect.fail(new ToolFailure({ message: sandbox.unavailable.message }))
+            const escalated = "sandbox_permissions" in input && input.sandbox_permissions === "require_escalated"
+            const justification =
+              "justification" in input && typeof input.justification === "string" ? input.justification : undefined
+            if (escalated && (!sandbox.enabled || sandbox.approval === "never"))
+              return Effect.fail(new ToolFailure({ message: "Sandbox escalation is not enabled on this server." }))
+            if (escalated && !justification?.trim())
+              return Effect.fail(
+                new ToolFailure({ message: "A non-empty justification is required for sandbox escalation." }),
+              )
             // Code Mode input has no background parameter.
             const background = "background" in input && input.background === true
             // A foreground timeout of 0 falls back to the default, so a call can't block until the command exits.
@@ -470,6 +531,10 @@ export const Plugin = {
                       stoppedBeforeStart,
                     ),
                   )
+                  if (sandbox.enabled && !target.environment.local)
+                    return yield* new ToolFailure({
+                      message: "Remote machine commands are unavailable while sandboxing is enabled.",
+                    })
                   const info = yield* shell.create(
                     {
                       command: input.command,
@@ -498,8 +563,30 @@ export const Plugin = {
                         finalTimeout = yield* restore(
                           Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
                         )
+                        if (escalated)
+                          yield* restore(
+                            Effect.raceFirst(
+                              Effect.gen(function* () {
+                                yield* permission.assert({
+                                  action: "sandbox.exec",
+                                  resources: [invocation.command],
+                                  ...Permission.invocation(context),
+                                  metadata: {
+                                    command: invocation.command,
+                                    cwd: invocation.cwd,
+                                    justification,
+                                    sandbox: "disabled",
+                                  },
+                                  prompt: "force",
+                                  sandboxCommand: yield* SandboxApproval.analyze(invocation),
+                                })
+                              }),
+                              stoppedBeforeStart,
+                            ),
+                          )
                         // A foreground timeout moves the command to the background instead of stopping it.
                         if (timeoutBackgrounds) invocation.timeout = 0
+                        if (sandbox.enabled) return yield* sandbox.prepare(invocation, escalated)
                       }),
                   )
                   yield* context.progress({ shellID: info.id })
@@ -517,6 +604,7 @@ export const Plugin = {
                     sessionID: context.sessionID,
                     info,
                     timeout: () => finalTimeout,
+                    sandboxed: sandbox.enabled && !escalated,
                   })
                   // Stopped while the command was starting: stop it now.
                   if (yield* Deferred.isDone(stopped)) return yield* cancelled(info, job.id)
@@ -587,5 +675,27 @@ export const Plugin = {
         })
       })
       .pipe(Effect.orDie)
+
+    const hook = (event: SessionHooks["context"]) =>
+      Effect.gen(function* () {
+        const tool = event.tools[name]
+        if (!tool) return
+        if (sandbox.enabled)
+          event.system.push(
+            SystemPart.make(
+              "Shell execution policy: the shell tool runs commands in an OS sandbox with restricted filesystem access and no network. " +
+                (sandbox.fullDiskRead
+                  ? "Disk reads are broadly allowed except for protected credentials and OpenCode state; writes remain limited to the workspace, scratch, and configured writable roots. "
+                  : "Reads are limited to the workspace, system runtime, and configured readable roots. ") +
+                "This policy takes precedence over generic environment descriptions. Scheduled shell checks, built-in file tools, searches, image file access and automatic formatters share this filesystem boundary; host integrations, web and MCP tools remain separate. Native file tools and automatic formatters cannot escalate; use an explicitly approved shell invocation when necessary. Worktree mutations and the shipped browser plugin are unavailable while sandboxed; Git snapshots are disabled. " +
+                (sandbox.approval === "never"
+                  ? "Escalation is disabled; continue within the sandbox."
+                  : "To run a command outside the sandbox, set sandbox_permissions=require_escalated and supply a justification. The user can approve one invocation or allow the same literal command again in this session; never assume a grant exists."),
+            ),
+          )
+      })
+    yield* ctx.session.hook("context", hook)
+    yield* ctx.session.hook("compaction", hook)
+    yield* ctx.session.hook("generate", hook)
   }),
 }

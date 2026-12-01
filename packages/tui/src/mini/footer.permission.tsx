@@ -33,6 +33,7 @@ import { toolFiletype } from "./tool"
 import { transparent, type RunBlockTheme, type RunFooterTheme } from "./theme"
 import type { MiniPermissionRequest, PermissionReply } from "./types"
 import { PatchDiff } from "../component/patch-diff"
+import { permissionDetailsOverflow, sandboxSessionScope } from "../util/permission"
 
 function buttons(
   list: PermissionOption[],
@@ -42,13 +43,14 @@ function buttons(
   onHover: (option: PermissionOption) => void,
   onSelect: (option: PermissionOption) => void,
   mono: boolean,
+  action: string,
 ) {
   return (
     <box width="100%" flexDirection="row" flexWrap="wrap" columnGap={1} flexShrink={0}>
       <For each={list}>
         {(option) => (
           <box
-            width={stringWidth(permissionLabel(option)) + 2}
+            width={stringWidth(permissionLabel(option, action)) + 2}
             height={1}
             flexShrink={0}
             paddingLeft={1}
@@ -66,7 +68,7 @@ function buttons(
               fg={option === selected ? theme.actionFocusedText : theme.actionSecondaryText}
               attributes={option === selected && mono ? TextAttributes.INVERSE : undefined}
             >
-              {permissionLabel(option)}
+              {permissionLabel(option, action)}
             </text>
           </box>
         )}
@@ -146,6 +148,7 @@ export function RunPermissionBody(props: {
   theme: RunFooterTheme
   block: RunBlockTheme
   onReply: (input: PermissionReply) => void | Promise<void>
+  onDetailsRows?: (rows: number) => void
   mono?: boolean
 }) {
   const dims = useTerminalDimensions()
@@ -155,6 +158,22 @@ export function RunPermissionBody(props: {
   const [state, setState] = createSignal(createPermissionBodyState(props.request))
   const stage = createMemo(() => state().stage)
   const info = createMemo(() => permissionInfo(props.request, props.directory?.(), props.mono))
+  const detailsOverflow = () => {
+    const details = info().sandboxDetails
+    if (!details) return false
+    return permissionDetailsOverflow(
+      [
+        info().title,
+        ...(details.reason ? [`Reason: ${details.reason}`] : []),
+        ...(details.directory ? [`Directory: ${details.directory}`] : []),
+        ...(stage() === "always" ? (props.request.save ?? []).map((command) => `Session command: ${command}`) : []),
+        ...(stage() === "always" ? sandboxSessionScope : details.scope),
+      ],
+      width(),
+      size().height,
+      compact() ? 5 : 9,
+    )
+  }
   const ft = createMemo(() => toolFiletype(info().file))
   let scroll: ScrollBoxRenderable | undefined
   const scrollbar = createMemo(() => ({
@@ -168,14 +187,15 @@ export function RunPermissionBody(props: {
     permissionOptions(stage()).filter((option) => option !== "always" || (props.request.save?.length ?? 0) > 0),
   )
   const busy = createMemo(() => state().submitting)
-  const controlsWidth = () => opts().reduce((total, option) => total + stringWidth(permissionLabel(option)) + 3, -1)
+  const controlsWidth = () =>
+    opts().reduce((total, option) => total + stringWidth(permissionLabel(option, props.request.action)) + 3, -1)
   const hint = () =>
     compact() && width() < 56
       ? "pgup/pgdn scroll"
       : `${props.mono ? "left/right" : "⇆"} select  enter confirm  esc ${stage() === "always" ? "cancel" : "reject"}`
   const inlineControls = () => controlsWidth() + stringWidth(hint()) + 1 <= width() - (compact() ? 0 : 5)
   const title = createMemo(() => {
-    if (stage() === "always") {
+    if (stage() === "always" && props.request.action !== "sandbox.exec") {
       return "Always allow"
     }
 
@@ -204,6 +224,9 @@ export function RunPermissionBody(props: {
     props.request.id
     if (scroll && !scroll.isDestroyed) scroll.scrollTo(0)
   })
+  createEffect(() => {
+    if (stage() === "reject" || !info().sandboxDetails) props.onDetailsRows?.(0)
+  })
 
   const submit = async (next: PermissionReply) => {
     setState((prev) => ({
@@ -212,7 +235,19 @@ export function RunPermissionBody(props: {
     }))
 
     try {
-      await props.onReply(next)
+      await props.onReply({
+        ...next,
+        ...(props.request.action === "sandbox.exec" || props.request.action === "sandbox.workspace"
+          ? {
+              experimental: {
+                acknowledgeSandbox: true,
+                ...(props.request.action === "sandbox.exec" && next.decision === "always"
+                  ? { saveSandboxPrefix: true }
+                  : {}),
+              },
+            }
+          : {}),
+      })
     } catch {
       setState((prev) => ({
         ...prev,
@@ -299,6 +334,58 @@ export function RunPermissionBody(props: {
     event.preventDefault()
   })
 
+  const detailsView = () => (
+    <Show when={info().sandboxDetails}>
+      {(details) => (
+        <box
+          id="mini.permission.details"
+          width="100%"
+          flexDirection="column"
+          flexShrink={0}
+          paddingLeft={compact() ? 0 : 2}
+          paddingRight={compact() ? 0 : 3}
+          onSizeChange={function () {
+            props.onDetailsRows?.(this.height)
+          }}
+        >
+          <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
+            <span style={{ fg: props.theme.muted }}>{info().icon} </span>
+            {info().title}
+          </text>
+          <Show when={details().reason}>
+            <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
+              <span style={{ fg: props.theme.warning }}>Reason: </span>
+              {details().reason}
+            </text>
+          </Show>
+          <Show when={details().directory}>
+            <text width="100%" fg={props.theme.link} wrapMode="word" flexShrink={0}>
+              <span style={{ fg: props.theme.warning }}>Directory: </span>
+              {details().directory}
+            </text>
+          </Show>
+          <Show when={stage() === "always"}>
+            <For each={props.request.save}>
+              {(command) => (
+                <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
+                  <span style={{ fg: props.theme.warning }}>Session command: </span>
+                  {command}
+                </text>
+              )}
+            </For>
+          </Show>
+          <For each={stage() === "always" ? sandboxSessionScope : details().scope}>
+            {(line) => (
+              <text width="100%" fg={props.theme.sandboxScope} wrapMode="word" flexShrink={0}>
+                {line}
+              </text>
+            )}
+          </For>
+        </box>
+      )}
+    </Show>
+  )
+
   return (
     <box
       width="100%"
@@ -321,6 +408,9 @@ export function RunPermissionBody(props: {
         <text height={1} fg={props.theme.text} wrapMode="none" truncate>
           <span style={{ fg: props.theme.permission }}>{props.mono ? "! " : "△ "}</span>
           {title()}
+          <Show when={info().sandboxDetails && detailsOverflow()}>
+            <span style={{ fg: props.theme.muted }}> pgup/pgdn scroll</span>
+          </Show>
         </text>
         <Show when={!compact() && stage() === "reject"}>
           <text fg={props.theme.muted}>Tell OpenCode what to do differently</text>
@@ -379,6 +469,7 @@ export function RunPermissionBody(props: {
           </box>
         }
       >
+        <Show when={!detailsOverflow()}>{(_visible) => detailsView()}</Show>
         <box
           width="100%"
           flexGrow={1}
@@ -400,15 +491,18 @@ export function RunPermissionBody(props: {
               scroll = item
             }}
           >
+            <Show when={detailsOverflow()}>{(_visible) => detailsView()}</Show>
             <Switch>
-              <Match when={stage() === "permission"}>
+              <Match when={stage() === "permission" || (stage() === "always" && info().sandboxDetails)}>
                 <box width="100%" flexDirection="column" flexShrink={0} gap={compact() ? 0 : 1}>
-                  <box width="100%" paddingLeft={compact() ? 0 : 1} flexShrink={0}>
-                    <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
-                      <span style={{ fg: props.theme.muted }}>{info().icon} </span>
-                      {info().title}
-                    </text>
-                  </box>
+                  <Show when={!info().sandboxDetails}>
+                    <box width="100%" paddingLeft={compact() ? 0 : 1} flexShrink={0}>
+                      <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
+                        <span style={{ fg: props.theme.muted }}>{info().icon} </span>
+                        {info().title}
+                      </text>
+                    </box>
+                  </Show>
                   <Show
                     when={info().diff}
                     fallback={
@@ -529,6 +623,7 @@ export function RunPermissionBody(props: {
               },
               run,
               props.mono ?? false,
+              props.request.action,
             )}
           </box>
           <Show

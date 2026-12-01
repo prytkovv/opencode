@@ -4,9 +4,11 @@ import { HttpClient, HttpClientResponse } from "effect/http"
 import fs from "fs/promises"
 import path from "path"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { AgentFiles } from "@opencode/core/agent-files"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { ConfigInstructionPlugin } from "@opencode/core/config/plugin/instruction"
+import { Environment } from "@opencode/core/environment/index"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Location } from "@opencode/core/location"
@@ -34,6 +36,7 @@ const instructionLayer = (input: {
   http?: HttpClient.HttpClient
   project?: boolean
   claude?: boolean
+  agentFiles?: AgentFiles.Interface
 }) => {
   const watcher = Watcher.testLayer
   const config = Config.testLayer(input.instructions ? [configured(input.instructions)] : [])
@@ -71,6 +74,14 @@ const instructionLayer = (input: {
     ),
     watcher,
     config,
+    Layer.succeed(
+      AgentFiles.Service,
+      input.agentFiles ?? {
+        sandboxed: false,
+        files: Environment.makeFiles(Environment.makeMemoryDriver()),
+        checkWrites: () => Effect.void,
+      },
+    ),
     Layer.succeed(HttpClient.HttpClient, input.http ?? respond(() => new Response(null, { status: 404 }))),
   )
 }
@@ -201,6 +212,44 @@ describe("InstructionDiscovery", () => {
 })
 
 describe("ConfigInstructionPlugin.Plugin", () => {
+  it.live("uses the restricted file reader for discovered project instructions", () =>
+    Effect.gen(function* () {
+      const { path: root } = yield* tmpdirScoped()
+      const project = path.join(root, "project")
+      const global = path.join(root, "config")
+      const document = path.join(project, "AGENTS.md")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(project)
+        await fs.mkdir(global)
+        await fs.writeFile(document, "host view")
+        await fs.writeFile(path.join(global, "AGENTS.md"), "global instructions")
+      })
+      const files = Environment.makeFiles(Environment.makeMemoryDriver())
+      yield* files.write(document, Buffer.from("restricted view"))
+      const initialized = yield* Effect.gen(function* () {
+        const discovery = yield* start()
+        return yield* readInitial(yield* discovery.load())
+      }).pipe(
+        Effect.provide(
+          instructionLayer({
+            home: root,
+            config: global,
+            agentFiles: { sandboxed: true, files, checkWrites: () => Effect.void },
+            locationServiceLayer: Layer.succeed(
+              Location.Service,
+              Location.Service.of(
+                location({ directory: AbsolutePath.make(project) }, { projectDirectory: AbsolutePath.make(project) }),
+              ),
+            ),
+          }),
+        ),
+      )
+      expect(initialized.text).toContain("global instructions")
+      expect(initialized.text).toContain("restricted view")
+      expect(initialized.text).not.toContain("host view")
+    }),
+  )
+
   it.live("loads global and upward project files and rescans them on change", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((tmp) => {

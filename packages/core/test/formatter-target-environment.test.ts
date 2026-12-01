@@ -1,3 +1,4 @@
+import { AgentFiles } from "@opencode/core/agent-files"
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
@@ -32,6 +33,7 @@ const fileToolsNode = makeLocationNode({
     Effect.all([registerToolPlugin(WriteTool.Plugin), registerToolPlugin(PatchTool.Plugin)], { discard: true }),
   ),
   deps: [
+    AgentFiles.node,
     Config.node,
     Environment.node,
     FileAccess.node,

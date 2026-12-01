@@ -79,6 +79,34 @@ it.live("corrupt or unreadable service.json fails cleanly and is never overwritt
   }).pipe(Effect.provide(NodeServices.layer)),
 )
 
+test("direct service startup uses the configured directory for sandbox settings", async () => {
+  await using root = await tmpdir()
+  const config = path.join(root.path, "config")
+  const alternate = path.join(root.path, "alternate")
+  await fs.mkdir(config)
+  await fs.mkdir(alternate)
+  await fs.writeFile(
+    path.join(config, ServiceConfig.filename()),
+    JSON.stringify({ env: { OPENCODE_CONFIG_DIR: alternate } }),
+  )
+  await fs.writeFile(
+    path.join(alternate, "opencode.json"),
+    JSON.stringify({ experimental: { sandbox: { enabled: true, writable_roots: [5] } } }),
+  )
+  const child = Bun.spawn(
+    [process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service", "--port", "0"],
+    {
+      env: isolatedEnv(root.path),
+      stderr: "pipe",
+      stdout: "ignore",
+      timeout: 8000,
+    },
+  )
+  const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited])
+  expect(stderr).toContain("Invalid enabled shell sandbox configuration")
+  expect(code).toBe(1)
+})
+
 test("CLI refuses to overwrite an invalid service.json on serve --service while status and stop still work", async () => {
   await using root = await tmpdir()
   const file = path.join(root.path, "config", ServiceConfig.filename())

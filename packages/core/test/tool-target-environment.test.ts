@@ -1,3 +1,5 @@
+import { AgentFiles } from "@opencode/core/agent-files"
+import { Sandbox } from "@opencode/core/sandbox"
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
@@ -46,6 +48,8 @@ const fileToolsNode = makeLocationNode({
     ),
   ),
   deps: [
+    AgentFiles.node,
+    Sandbox.node,
     Tool.node,
     FileAccess.node,
     FileMutation.node,

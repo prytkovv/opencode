@@ -1,3 +1,5 @@
+import { Sandbox } from "@opencode/core/sandbox"
+import { AgentFiles } from "@opencode/core/agent-files"
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect, test } from "bun:test"
@@ -77,6 +79,9 @@ const toolPlugins = makeLocationNode({
     ),
   ),
   deps: [
+    Ripgrep.agentNode,
+    Sandbox.node,
+    AgentFiles.node,
     Agent.node,
     Config.node,
     Environment.node,

@@ -26,6 +26,7 @@ import { Environments } from "../environment/environments.js"
 import { McpInstructions } from "../mcp/instructions.js"
 import { McpTool } from "../tool/mcp.js"
 import { ReferenceInstructions } from "../reference/instructions.js"
+import { Sandbox } from "../sandbox.js"
 import { SkillInstructions } from "../skill/instructions.js"
 import { Tool } from "../tool.js"
 import { modelTools } from "../tool/model-policy.js"
@@ -97,6 +98,7 @@ const layer = Layer.effect(
     const discovery = yield* InstructionDiscovery.Service
     const entries = yield* InstructionEntry.Service
     const flags = yield* Flag.Service
+    const sandbox = yield* Sandbox.Service
     const environment = yield* Environment.Service
     const location = yield* Location.Service
     const sessionCwd = yield* SessionCwd.make
@@ -182,7 +184,7 @@ const layer = Layer.effect(
       const policyModel = selected?.info ?? (fallbackRef && Model.Info.default(fallbackRef.providerID, fallbackRef.id))
       const tools = yield* registry.snapshot(policy, {
         services,
-        api: Context.make(CodeModeApi.Service, opencodeApi ? api : CodeModeApi.disabled).pipe(
+        api: Context.make(CodeModeApi.Service, opencodeApi && !sandbox.enabled ? api : CodeModeApi.disabled).pipe(
           Context.add(Location.Service, location),
         ),
         ...(codeModeAgents ? { agents: Context.make(CodeModeAgents.Service, agentRunner) } : {}),
@@ -291,6 +293,7 @@ export const node = makeLocationNode({
     McpInstructions.node,
     McpTool.node,
     ReferenceInstructions.node,
+    Sandbox.node,
     SessionCwdInstructions.node,
     SessionRunnerModel.node,
     SessionModelRequest.node,

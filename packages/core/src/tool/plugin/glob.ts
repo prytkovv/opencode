@@ -4,6 +4,7 @@ import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { Effect, Schema } from "effect"
 import path from "path"
+import { AgentFiles } from "../../agent-files.js"
 import { toolFailure } from "../runtime.js"
 import { ToolSearch } from "../search.js"
 import { FileSystem } from "../../filesystem.js"
@@ -46,7 +47,8 @@ export const toModelContent = (entries: EncodedOutput, truncated = false) => {
 export const Plugin = {
   id: "opencode.tool.glob",
   effect: Effect.fn("GlobTool.Plugin")(function* (ctx: Context) {
-    const ripgrep = yield* Ripgrep.Service
+    const agentFiles = yield* AgentFiles.Service
+    const ripgrep = yield* Ripgrep.AgentService
     const location = yield* Location.Service
     const access = yield* FileAccess.Service
     const permission = yield* Permission.Service
@@ -67,6 +69,7 @@ export const Plugin = {
               yield* access.authorizeExternal([target], context)
               yield* permission.assert({
                 action: name,
+                prompt: agentFiles.sandboxed ? "skip" : undefined,
                 resources: [input.pattern],
                 save: ["*"],
                 metadata: {

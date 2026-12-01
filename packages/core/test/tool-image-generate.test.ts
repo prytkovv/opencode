@@ -1,8 +1,10 @@
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
+import { AgentFiles } from "@opencode/core/agent-files"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
+import { Environment } from "@opencode/core/environment/index"
 import { Generate } from "@opencode/core/generate"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
@@ -11,6 +13,7 @@ import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
+import { Sandbox } from "@opencode/core/sandbox"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { Tool } from "@opencode/core/tool"
@@ -19,6 +22,7 @@ import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { Document, Event, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import type { ImageRequest, ImageResult } from "@opencode/schema/generate"
+import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { Effect, Layer, Schedule, Stream } from "effect"
 import { testEffect } from "./lib/effect"
@@ -41,7 +45,7 @@ const fixture = {
   deny: undefined as string | undefined,
 }
 
-const it = testEffect(
+const imageTestLayer = (replacements: LayerNode.Replacements = []) =>
   makePluginTestLayer(
     permissionLayer({
       assertNotDenied: (input) => Effect.sync(() => void fixture.checked.push(input)),
@@ -76,7 +80,35 @@ const it = testEffect(
         },
       }),
     ),
-  ),
+    replacements,
+  )
+
+const it = testEffect(imageTestLayer())
+const sandboxFiles = Environment.makeFiles(Environment.makeMemoryDriver())
+const checkedWrites: AgentFiles.WriteCheck[] = []
+const sandboxed = testEffect(
+  imageTestLayer([
+    AgentFiles.node.mock({
+      sandboxed: true,
+      files: sandboxFiles,
+      checkWrites: (targets) => Effect.sync(() => void checkedWrites.push(...targets)),
+    }),
+  ]),
+)
+const unavailable = new Sandbox.UnavailableError({
+  message: "Sandboxed operations require a supported local execution host.",
+})
+const noLocalSandbox = testEffect(
+  imageTestLayer([
+    Sandbox.node.mock({
+      enabled: true,
+      unavailable,
+      scratch: undefined,
+      approval: "on-request",
+      fullDiskRead: false,
+      files: Effect.fail(unavailable),
+    }),
+  ]),
 )
 
 const imageModel = (providerID: string, id: string, update: (model: Model.MutableInfo) => void = () => {}) =>
@@ -90,7 +122,7 @@ const imageModel = (providerID: string, id: string, update: (model: Model.Mutabl
     )
   })
 
-const setup = (providerID = "test") =>
+const setup = (providerID = "test", sandbox?: Sandbox.Interface) =>
   Effect.gen(function* () {
     fixture.requests.length = 0
     fixture.assertions.length = 0
@@ -103,7 +135,8 @@ const setup = (providerID = "test") =>
     const sessions = yield* Session.Service
     const location = yield* Location.Service
     const host = yield* PluginHost.make(plugins, "test")
-    yield* ImageGenerateTool.Plugin.effect(host)
+    const imagePlugin = ImageGenerateTool.Plugin.effect(host)
+    yield* sandbox ? imagePlugin.pipe(Effect.provideService(Sandbox.Service, sandbox)) : imagePlugin
     yield* OpenCodeTools.Plugin.effect(host)
     const session = yield* sessions.create({
       location: Location.Ref.make({ directory: location.directory }),
@@ -170,6 +203,45 @@ const text = (result: { readonly content?: ReadonlyArray<Tool.Content> }) =>
 const failure = (result: { readonly error?: { readonly message: string } }) => result.error?.message
 
 describe("generate_image", () => {
+  noLocalSandbox.live("rejects generation before provider submission when the sandbox has no local host", () =>
+    Effect.gen(function* () {
+      yield* imageModel("test", "painter")
+      const { run } = yield* setup()
+      const result = yield* run({ prompt: "A still life" })
+      expect(fixture.requests).toEqual([])
+      expect(result).toMatchObject({
+        status: "error",
+        error: {
+          type: "tool.execution",
+          message: "Sandboxed image generation requires a supported local execution host.",
+        },
+      })
+    }),
+  )
+
+  sandboxed.live("uses agent file access and sandbox scratch for image input and output", () =>
+    Effect.gen(function* () {
+      const sandbox = yield* Sandbox.Service
+      const location = yield* Location.Service
+      const scratch = path.join(location.directory, "sandbox-scratch")
+      checkedWrites.length = 0
+      yield* imageModel("test", "painter", (model) => {
+        model.capabilities.input = ["text", "image"]
+      })
+      const { run, notice, directory } = yield* setup("test", { ...sandbox, enabled: true, scratch })
+      yield* sandboxFiles.write(path.join(directory, "in.png"), Buffer.from(PNG, "base64"))
+      const result = yield* run({ prompt: "edit", images: ["in.png"] })
+      expect(result.status).toBe("completed")
+      const output = `${result.metadata?.path}.png`
+      expect(output).toStartWith(path.join(scratch, "images") + path.sep)
+      expect(yield* notice(result)).toContain(`Saved image: ${output}`)
+      expect(fixture.requests[0]?.images).toEqual([{ data: PNG, mime: "image/png", name: "in.png" }])
+      expect(checkedWrites).toEqual([{ path: output, operation: "write", bytes: Buffer.byteLength(PNG, "base64") }])
+      expect(yield* Effect.promise(() => Bun.file(output).exists())).toBe(false)
+      expect(Buffer.from((yield* sandboxFiles.read(output)).bytes).toString("base64")).toBe(PNG)
+    }),
+  )
+
   it.live("is registered only while an image model is available", () =>
     Effect.gen(function* () {
       yield* setup()
