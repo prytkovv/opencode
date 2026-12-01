@@ -7,7 +7,8 @@ import { Location } from "./location.js"
 import type { Instance } from "./instance.js"
 
 export interface Interface {
-  readonly get: (ref: Location.Ref) => Layer.Layer<Instance.Services, Instance.Error>
+  /** Configuration requests use a separate instance that cannot execute sandboxed operations. */
+  readonly get: (ref: Location.Ref, purpose?: "configuration") => Layer.Layer<Instance.Services, Instance.Error>
   readonly contextEffect: (
     ref: Location.Ref,
   ) => Effect.Effect<Context.Context<Instance.Services>, Instance.Error, Scope.Scope>

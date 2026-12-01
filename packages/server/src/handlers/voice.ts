@@ -13,7 +13,7 @@ export const VoiceHandler = HttpApiBuilder.group(Api, "server.voice", (handlers)
   Effect.gen(function* () {
     const global = yield* Global.Service
     const locations = yield* LocationServiceMap.Service
-    const services = locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }))
+    const services = locations.get(Location.Ref.make({ directory: AbsolutePath.make(global.config) }), "configuration")
     return handlers
       .handle(
         "voice.models",
