@@ -1,0 +1,95 @@
+name: Build OpenCode hotfix for macOS
+
+on:
+  push:
+    branches: [opencode-2.4.3-hotfix, hotfix-ci-2.4.3]
+  pull_request:
+    branches: [opencode-2.4.3-hotfix]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Test OS file opener
+        working-directory: packages/util
+        run: bun test ./src/open.test.ts
+
+      - name: Test link clicks and compact tab tooltips
+        working-directory: packages/tui
+        run: |
+          tests=(./test/ui/link.test.tsx ./test/component/session-tabs-rail.test.tsx)
+          if [[ -e ./test/app-links.test.ts || -L ./test/app-links.test.ts ]]; then
+            tests+=(./test/app-links.test.ts)
+          fi
+          # Bun can succeed with a missing path when another test file matches.
+          for test_file in "${tests[@]}"; do
+            if [[ ! -f "$test_file" ]]; then
+              printf 'Expected a test file at %s\n' "$test_file" >&2
+              exit 1
+            fi
+          done
+          bun test --config=./bunfig.toml --timeout 30000 "${tests[@]}"
+
+      - name: Build native CLI
+        working-directory: packages/cli
+        env:
+          OPENCODE_CHANNEL: latest
+          OPENCODE_VERSION: 2.4.3
+        run: |
+          test "$(uname -m)" = arm64
+          bun run script/build.ts --single --skip-install
+
+      - name: Verify executable
+        working-directory: packages/cli
+        run: |
+          bin=dist/cli-darwin-arm64/bin/opencode
+          file -b "$bin" | grep -E '^Mach-O 64-bit executable arm64([[:space:],]|$)'
+          version=$("$bin" --version)
+          printf '%s\n' "$version"
+          test "$version" = 'opencode v2.4.3'
+
+      - name: Test the packaged sandbox when present
+        working-directory: packages/cli
+        env:
+          TMPDIR: /private/tmp
+        run: |
+          smoke_script=./script/sandbox-smoke.ts
+          if [[ ! -e "$smoke_script" && ! -L "$smoke_script" ]]; then
+            echo 'Sandbox smoke script is not present on this branch.'
+            exit 0
+          fi
+          test -f "$smoke_script"
+          release=ripgrep-15.1.0-aarch64-apple-darwin
+          archive="$RUNNER_TEMP/$release.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            --output "$archive" "https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/$release.tar.gz"
+          echo "378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$release/rg"
+          OPENCODE_TEST_RIPGREP="$RUNNER_TEMP/$release/rg" \
+            bun run "$smoke_script" dist/cli-darwin-arm64/bin/opencode
+
+      - name: Package executable
+        if: github.event_name == 'push' && github.ref == 'refs/heads/opencode-2.4.3-hotfix'
+        run: |
+          bin_dir=packages/cli/dist/cli-darwin-arm64/bin
+          tar -czf "$RUNNER_TEMP/opencode-2.4.3-hotfix-darwin-arm64.tar.gz" -C "$bin_dir" opencode
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/opencode-2.4.3-hotfix'
+        with:
+          name: opencode-2.4.3-hotfix-darwin-arm64
+          path: ${{ runner.temp }}/opencode-2.4.3-hotfix-darwin-arm64.tar.gz
+          if-no-files-found: error
