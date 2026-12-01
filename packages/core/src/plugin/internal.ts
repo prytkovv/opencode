@@ -40,6 +40,7 @@ import { Worktree } from "../worktree.js"
 import { WorktreeStrategies } from "../worktree/strategies.js"
 import { Bus } from "../bus.js"
 import { Environment } from "../environment/index.js"
+import { AgentFiles } from "../agent-files.js"
 import { FileAccess } from "../file-access.js"
 import { FileMutation } from "../file-mutation.js"
 import { FileWrite } from "../file-write.js"
@@ -133,6 +134,7 @@ import { VcsGitPlugin } from "./vcs/git.js"
 import { VerbosityPlugin } from "./verbosity.js"
 import { WarmingPlugin } from "./warming.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
+import { Sandbox } from "../sandbox.js"
 
 const nodes = [
   Agent.node,
@@ -150,6 +152,7 @@ const nodes = [
   Credential.node,
   Bus.node,
   Environment.node,
+  AgentFiles.node,
   FileAccess.node,
   FileMutation.node,
   FileWrite.node,
@@ -178,6 +181,7 @@ const nodes = [
   Reference.node,
   WebSearch.node,
   Ripgrep.node,
+  Ripgrep.agentNode,
   Automation.node,
   Session.node,
   SessionCompaction.node,
@@ -187,6 +191,7 @@ const nodes = [
   SubagentJob.node,
   SharedCache.node,
   Shell.node,
+  Sandbox.node,
   ShellSelect.node,
   Snapshot.node,
   Skill.node,
@@ -294,17 +299,20 @@ export const list = Effect.fn("PluginInternal.list")(function* () {
     BrowserTunnelHost.Reference,
     gateway.hostForLocation(flags.enabled("browser_stream_tunnel")),
   )
+  const sandbox = Context.get(context, Sandbox.Service)
   const resolve = (plugins: readonly InternalPlugin[]) =>
-    plugins.map(
-      (plugin) =>
-        ({
-          id: plugin.id,
-          effect: (host) =>
-            plugin.effect(host).pipe(Effect.provide(plugin.id === BrowserPlugin.id ? browserContext : context)),
-          revision: "internal",
-          source: { type: "builtin" },
-        }) satisfies Generation,
-    )
+    plugins
+      .filter((plugin) => !sandbox.enabled || plugin.id !== BrowserPlugin.id)
+      .map(
+        (plugin) =>
+          ({
+            id: plugin.id,
+            effect: (host) =>
+              plugin.effect(host).pipe(Effect.provide(plugin.id === BrowserPlugin.id ? browserContext : context)),
+            revision: "internal",
+            source: { type: "builtin" },
+          }) satisfies Generation,
+      )
   return {
     pre: resolve(pre),
     post: resolve(post),

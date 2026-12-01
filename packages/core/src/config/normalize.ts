@@ -502,6 +502,15 @@ function normalizeExperimental(
       unsupportedExperimental.forEach((key) =>
         unsupportedIfPresent(experimental, key, ["experimental", key], diagnostics),
       )
+      if (own(experimental, "sandbox")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.sandbox,
+          experimental.sandbox,
+          ["experimental", "sandbox"],
+          diagnostics,
+        )
+        if (value !== undefined) result.sandbox = value
+      }
       for (const key of ["automations", "schedules"]) {
         if (!own(experimental, key)) continue
         diagnostics.push({

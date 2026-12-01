@@ -1,0 +1,109 @@
+---
+title: "Sandbox"
+---
+
+The experimental execution sandbox uses macOS Seatbelt or Linux Bubblewrap and seccomp to confine local agent shell commands, built-in file operations and searches, and automatic formatters. Local file access for image and video tools and automatically discovered project instructions follows the same policy. The sandbox is disabled by default.
+
+## Enable the sandbox
+
+Add the settings to your global `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "experimental": {
+    "sandbox": {
+      "enabled": true,
+      "readable_roots": ["/opt/my-toolchain"],
+    },
+  },
+}
+```
+
+The additional readable root is optional. Settings apply when the server starts. Restart an existing background service with `opencode service restart` to apply changes; `opencode --standalone /path/to/project` starts a separate server with the same global settings. Project configuration cannot enable or change the sandbox.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Set to `true` to enable. |
+| `approval` | `on-request` | Lets agents request to run shell commands outside the sandbox. Set to `never` to disable those requests. |
+| `full_disk_read` | `false` | Allow broad disk reads, subject to [read exclusions](#read-exclusions). |
+| `linux.binary` | Unset | Absolute path to a custom Bubblewrap executable on Linux. Overrides system discovery. |
+| `allow_root_git_writes` | `false` | Allow writes to otherwise protected Git metadata at writable roots within the workspace. |
+| `readable_roots` | `[]` | Additional existing absolute paths that may be read. |
+| `writable_roots` | `[]` | Additional existing absolute paths that may be written. |
+
+The embedded server accepts equivalent `sandbox` startup options. Unsupported hosts refuse to start with sandboxing enabled. On supported hosts, remote workspaces can open, but operations that require sandboxing, including shell and confined file tools, are unavailable there.
+
+## Behavior
+
+Commands and their descendants can write to the workspace, sandbox scratch, and configured writable roots, except protected metadata and credentials. Reads are restricted to those roots, configured readable roots, registered [references](/references), and system/runtime paths. References are trusted read grants, including repositories cloned into OpenCode's data directory; their contents may be read by the agent without a separate sandbox approval. Registering a reference does not grant write access or remove existing write access: a reference inside the workspace or another writable root remains writable unless separately protected. [Read exclusions](#read-exclusions) still apply. The default runtime grants include `/private/etc`, `/Library/Preferences`, and selected Homebrew installation directories under `/opt/homebrew`; they can contain configuration readable by your account. Broad reads expose more of the account's files, so opt in only when appropriate. Command network access is blocked.
+
+The sandbox protects built-in project skill directories under `.opencode`, `.agents`, and `.claude`, as well as `opencode.json` and `opencode.jsonc`, against writes in the project and on its ancestors within a writable root. Use `readable_roots` to protect custom `skills` paths and targets of links inside skill directories if those targets are otherwise writable.
+
+By default, the sandbox protects `.git` directly beneath the workspace and each other writable root, including the backing directory of a Git pointer file. It does not scan for nested repositories or submodules. To protect a nested repository’s Git metadata, list that repository as a writable root. Set `allow_root_git_writes` to `true` to lift Git metadata protection for the workspace root and configured writable roots inside it. The option adds no writable roots.
+
+The session scratch directory (`$TMPDIR`) allows Git writes by default for throwaway repositories. Git commands there still run under the same filesystem and network restrictions.
+
+```jsonc
+{
+  "experimental": { "sandbox": { "enabled": true, "allow_root_git_writes": true } },
+}
+```
+
+Other filesystem and network rules still apply. If a linked worktree stores Git metadata outside the workspace, this setting does not grant write access to it. Enable this only for workspaces you trust with changes to Git configuration and hooks, which can affect later Git commands you run outside the sandbox.
+
+Read-only Git commands can run if their configuration and dependencies are readable.
+
+When a sandboxed workspace starts, OpenCode asks Git for the active system and global configuration origins and grants read access to the discovered files, including user-configured includes. These files can contain personal information or credentials, which the agent can read. Repository-controlled includes are not automatically granted access to files outside the workspace, and read exclusions still apply. Restart the workspace or server after changing the set of Git configuration files. Git does not report an origin for an empty configuration file; if it cannot read one, add that file to `readable_roots`.
+
+The sandbox filters inherited environment variables by name for shell commands, including approved escapes. Other variables can still reach the command. Keep credentials and authenticated connection strings out of the server environment when they should be inaccessible to agents.
+
+Shell commands and built-in file operations skip the default approval prompt when no rule matches. Explicit `ask` and `deny` rules still apply. With `approval` set to `on-request`, the agent can ask to run a shell command outside the sandbox. The prompt shows the command, reason, and scope. You can approve one invocation, or, for eligible commands, allow the same command and arguments again in the current session, directory, and shell until the server restarts. An approved escape runs with your account's filesystem and network access. Rejection or a missing approval does not run the escaped command. The sandbox does not automatically retry failed commands; a failure may have partial effects.
+
+Automatic formatters and their discovery commands run inside the sandbox. Formatter failures do not undo an edit. Automatically discovered project instructions are read within the sandbox's filesystem policy.
+
+While sandboxing is enabled, agent tools cannot move sessions or create or remove worktrees. You can still move a session through the client. [Snapshots and file undo](/snapshots) and the bundled browser plugin are unavailable.
+
+Specify a workspace path for generated images or videos you want to retain. The default sandboxed output is temporary and may be unavailable to a recovered job after the server restarts.
+
+## Read exclusions
+
+Even with `full_disk_read` enabled, sandboxed operations cannot read these paths or their descendants:
+
+- OpenCode's global configuration and state directories, including custom locations used by the server.
+- The server's configured SQLite database and its journal files, including custom database locations.
+- OpenCode's global data directory, except for registered references within it. When such a reference is present, `auth.json`, database files (`.db`, `.sqlite`, and `.sqlite3`, including SQLite journals), and the `log`, `shell`, `snapshot`, `storage`, `tool-output`, and `artifacts` directories directly under the data directory remain excluded.
+- `.aws` and `.ssh` directly under the user's home directory.
+- `.aws` and `.ssh` directly under each writable root, including the workspace, sandbox scratch, and configured writable roots.
+- Existing symlink targets of those excluded paths.
+
+This list describes the current implementation and may not be authoritative; exclusions can change between OpenCode versions. Consult the sandbox policy in the source for the version you are using for the authoritative list. These exclusions do not cover every possible credential or sensitive file. Other write-protected paths are not necessarily excluded from reads.
+
+## Inspect and troubleshoot
+
+Run `opencode debug sandbox --standalone`, or `opencode debug sandbox --server <url>` to inspect a running server. The TUI Status view reports the connected server's effective policy. When disconnected or connected to an older server, enforcement is unknown.
+
+Configured roots must be existing absolute paths. Startup fails if the OS cannot apply the policy or the sandbox file runtime cannot start. For a program that cannot load its libraries, grant the necessary installation path as a readable root or opt into broad reads. A permission-denial hint on a failed command is advisory: the cause can be the sandbox or ordinary account permissions.
+
+## Linux prerequisites
+
+Linux requires a compatible system Bubblewrap (`bwrap`) and a host that permits unprivileged user, mount, PID, IPC, and network namespaces and a fresh sandbox procfs. Install Bubblewrap through your distribution. OpenCode probes standard system install paths first and fails sandbox startup if it cannot run a usable binary.
+
+Set `experimental.sandbox.linux.binary` in your global `opencode.json[c]` to the absolute path of a custom executable. This overrides discovery. If the configured binary fails its startup probe, sandbox startup fails. OpenCode protects the custom binary and its containing path within writable roots against sandboxed writes.
+
+OpenCode releases do not ship Bubblewrap. Without an override, the system probe can fall back to a manually supplied executable named `bwrap` in `opencode-sandbox/` next to the OpenCode binary. Keep this fallback outside all sandbox-writable roots.
+
+Bubblewrap temporarily creates empty mount targets when protecting paths that did not exist at launch. OpenCode removes its empty targets once the last command using them exits or is cancelled. These entries can be visible during a command and can remain if the server is forcibly killed. OpenCode ignores its tracked empty config placeholders when discovering configuration. If a placeholder occupies the path for a new config, retry after the command exits. In privileged environments, a masked file can read as empty. Its original contents remain hidden and the mask is read-only.
+
+Run `bun run --cwd packages/core test:sandbox` to validate enforcement on Linux. To validate a compiled Bun CLI end to end, run `bun run --cwd packages/cli script/sandbox-smoke.ts /absolute/path/to/opencode`.
+
+## Web access
+
+With the sandbox enabled, `webfetch` and `websearch` ask for approval by default. Code Mode `fetch()` uses the same `webfetch` permission. These requests run through OpenCode's server and can reach the network independently of the shell sandbox.
+
+Explicit matching permission rules still apply, including wildcard rules. To allow fetches without a prompt, for example, add `{ "action": "webfetch", "resource": "*", "effect": "allow" }` to your `permissions` list. Add a separate rule for `websearch` to allow searches. With sandboxing disabled, both tools keep their usual default of `allow`.
+
+## Scope and limitations
+
+The OpenCode server process runs outside the OS sandbox. Configured providers, server-side web requests (including Code Mode HTTP), MCP services, trusted executable plugins, and human-operated terminals and host APIs retain their own authority. Sandboxed sessions disable Code Mode access to the in-process `opencode://` API.
+
+Approved shell escapes run outside the sandbox. The sandbox sets no CPU, memory, or process-count quotas. See the repository's [authority audit](https://github.com/anomalyco/opencode/blob/dev/SANDBOX_AUDIT.md) for implementation details.

@@ -1,4 +1,5 @@
 import { Agent } from "@opencode/core/agent"
+import { AgentFiles } from "@opencode/core/agent-files"
 import { App } from "@opencode/core/app"
 import { Artifact } from "@opencode/core/artifact"
 import { BlobStore } from "@opencode/core/blob-store"
@@ -10,6 +11,8 @@ import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
+import { tempGlobalLayer } from "../fixture/global"
+import { Sandbox } from "@opencode/core/sandbox"
 import { Flag } from "@opencode/core/flag"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { AppProcess } from "@opencode/util/process"
@@ -29,6 +32,7 @@ import { Mcp } from "@opencode/core/mcp/index"
 import { Model } from "@opencode/core/model"
 import { ModelsDev } from "@opencode/core/models-dev"
 import { Npm } from "@opencode/util/npm"
+import { PluginInternal } from "@opencode/core/plugin/internal"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
@@ -92,6 +96,7 @@ const permissionLayer = Layer.succeed(
     close: Effect.void,
     ask: (input) => Effect.succeed({ id: input.id ?? Permission.ID.create(), effect: "ask" }),
     assert: () => Effect.void,
+    assertSandboxedShell: () => Effect.void,
     assertNotDenied: () => Effect.void,
     allows: () => Effect.succeed(false),
     reply: () => Effect.void,
@@ -120,8 +125,10 @@ export const makePluginTestLayer = (
       Flag.node,
       Database.node,
       Environment.node,
+      AgentFiles.node,
       FileAccess.node,
       Global.node,
+      Sandbox.node,
       Bus.node,
       Form.node,
       Generate.node,
@@ -174,3 +181,14 @@ export const makePluginTestLayer = (
   ).pipe(Layer.provideMerge(configLayer))
 
 export const PluginTestLayer = makePluginTestLayer()
+
+export const InternalPluginTestLayer = AppNodeBuilder.build(PluginInternal.requirements, [
+  Location.node.replace(tempLocationLayer),
+  Global.node.replace(tempGlobalLayer),
+  Npm.node.replace(npmLayer),
+  Config.node.replace(configLayer),
+  Mcp.node.replace(emptyMcpLayer),
+  Generate.node.replace(generateLayer),
+  Permission.node.replace(permissionLayer),
+  offlineModels,
+])

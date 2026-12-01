@@ -1,13 +1,20 @@
 import { createStore } from "solid-js/store"
-import { createMemo, For, Match, Show, Switch } from "solid-js"
+import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js"
 import { Portal, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
-import type { TextareaRenderable } from "@opentui/core"
+import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core"
 import { useTheme, useThemes } from "../../context/theme"
 import type { PermissionReply, PermissionRequest } from "@opencode/client"
 import { SplitBorder } from "../../ui/border"
 import { useData } from "../../context/data"
 import { filetype } from "../../util/filetype"
-import { permissionAlwaysLines, permissionOptionLabel, permissionPresentation } from "../../util/permission"
+import {
+  permissionAlwaysLines,
+  permissionDetailsOverflow,
+  permissionOptionLabel,
+  permissionPresentation,
+  sandboxSessionScope,
+} from "../../util/permission"
+import { tint } from "../../theme/color"
 import { getScrollAcceleration } from "../../util/scroll"
 import { useConfig, useCursorStyle } from "../../config"
 import { Keymap } from "../../context/keymap"
@@ -110,12 +117,22 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
   )
 }
 
-export function PermissionPrompt(props: { request: PermissionRequest; directory?: string }) {
+export function PermissionPrompt(props: {
+  request: PermissionRequest
+  directory?: string
+  availableHeight?: number
+  availableWidth?: number
+}) {
   const data = useData()
   const toast = useToast()
+  const config = useConfig().data
+  const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   const [store, setStore] = createStore({
     stage: "permission" as PermissionStage,
   })
+  const [detailsRows, setDetailsRows] = createSignal(0)
+  const dimensions = useTerminalDimensions()
+  let permissionScroll: ScrollBoxRenderable | undefined
   const pathFormatter = usePathFormatter()
   const session = createMemo(() => data.session.get(props.request.sessionID))
 
@@ -135,7 +152,20 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
   function reply(value: PermissionReply, message?: string) {
     void data.session.permission
-      .reply({ sessionID: props.request.sessionID, requestID: props.request.id, decision: value, message })
+      .reply({
+        sessionID: props.request.sessionID,
+        requestID: props.request.id,
+        decision: value,
+        message,
+        ...(props.request.action === "sandbox.exec" || props.request.action === "sandbox.workspace"
+          ? {
+              experimental: {
+                acknowledgeSandbox: true,
+                ...(props.request.action === "sandbox.exec" && value === "always" ? { saveSandboxPrefix: true } : {}),
+              },
+            }
+          : {}),
+      })
       .catch((error: unknown) => toast.error(error))
   }
 
@@ -165,7 +195,75 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
             },
             pathFormatter.format,
           )
-          const presentationBody = () =>
+          const detailsOverflow = (option: string) => {
+            const details = current.sandboxDetails
+            if (!details) return false
+            return permissionDetailsOverflow(
+              [
+                ...(details.reason ? [`Reason: ${details.reason}`] : []),
+                ...(details.directory ? [`Directory: ${details.directory}`] : []),
+                ...(option === "always"
+                  ? (props.request.save ?? []).map((command) => `Session command: ${command}`)
+                  : []),
+                ...(option === "always" ? sandboxSessionScope : details.scope),
+              ],
+              props.availableWidth ?? dimensions().width,
+              props.availableHeight ?? dimensions().height,
+              11,
+            )
+          }
+          const detailsView = (option: string) => (
+            <Show when={current.sandboxDetails}>
+              {(details) => (
+                <box
+                  id="session.permission.details"
+                  flexDirection="column"
+                  paddingLeft={2}
+                  flexShrink={0}
+                  onSizeChange={function () {
+                    setDetailsRows(this.height)
+                  }}
+                >
+                  <Show when={details().reason}>
+                    <text width="100%" fg={theme.text.base} wrapMode="word" flexShrink={0}>
+                      <span style={{ fg: theme.text.feedback.warning.base }}>Reason: </span>
+                      {details().reason}
+                    </text>
+                  </Show>
+                  <Show when={details().directory}>
+                    <text width="100%" fg={theme.text.feedback.info.base} wrapMode="word" flexShrink={0}>
+                      <span style={{ fg: theme.text.feedback.warning.base }}>Directory: </span>
+                      {details().directory}
+                    </text>
+                  </Show>
+                  <Show when={option === "always"}>
+                    <For each={props.request.save}>
+                      {(command) => (
+                        <text width="100%" fg={theme.text.base} wrapMode="word" flexShrink={0}>
+                          <span style={{ fg: theme.text.feedback.warning.base }}>Session command: </span>
+                          {command}
+                        </text>
+                      )}
+                    </For>
+                  </Show>
+                  <For each={option === "always" ? sandboxSessionScope : details().scope}>
+                    {(line) => (
+                      <text
+                        width="100%"
+                        fg={tint(theme.text.feedback.warning.base, theme.text.base, 0.55)}
+                        wrapMode="word"
+                        flexShrink={0}
+                      >
+                        {line}
+                      </text>
+                    )}
+                  </For>
+                </box>
+              )}
+            </Show>
+          )
+
+          const presentationBody = (option: string) =>
             props.request.action === "edit" ? (
               <EditBody file={current.file} diff={current.diff} patch={current.patch} />
             ) : props.request.action === "external_directory" ? (
@@ -178,30 +276,55 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                 </box>
               </Show>
             ) : (
-              <box paddingLeft={1}>
-                <For each={current.lines}>
-                  {(line) => (
-                    <text
-                      fg={
-                        props.request.action === "shell" ||
-                        props.request.action === "subagent" ||
-                        props.request.action === "task"
-                          ? theme.text.base
-                          : theme.text.muted
-                      }
-                    >
-                      {line}
-                    </text>
-                  )}
-                </For>
-              </box>
+              <scrollbox
+                id="session.permission.body"
+                width="100%"
+                flexGrow={1}
+                minHeight={0}
+                ref={(item) => (permissionScroll = item)}
+                viewportOptions={{ paddingLeft: 1 }}
+                scrollAcceleration={scrollAcceleration()}
+                verticalScrollbarOptions={{
+                  trackOptions: {
+                    backgroundColor: theme.background.base,
+                    foregroundColor: theme.scrollbar.base,
+                  },
+                }}
+              >
+                <box width="100%" flexDirection="column" flexShrink={0}>
+                  <Show when={detailsOverflow(option)}>{(_visible) => detailsView(option)}</Show>
+                  <For each={current.lines}>
+                    {(line) => (
+                      <text
+                        width="100%"
+                        wrapMode="word"
+                        flexShrink={0}
+                        fg={
+                          props.request.action === "shell" ||
+                          props.request.action === "subagent" ||
+                          props.request.action === "task"
+                            ? theme.text.base
+                            : theme.text.muted
+                        }
+                      >
+                        {line}
+                      </text>
+                    )}
+                  </For>
+                </box>
+              </scrollbox>
             )
 
-          const header = () => (
+          const header = (option: string) => (
             <box flexDirection="column" gap={0}>
               <box flexDirection="row" gap={1} flexShrink={0}>
                 <text fg={theme.text.feedback.warning.base}>{"△"}</text>
-                <text fg={theme.text.base}>Permission required</text>
+                <text fg={theme.text.base}>
+                  Permission required
+                  <Show when={current.sandboxDetails && detailsOverflow(option)}>
+                    <span style={{ fg: theme.text.muted }}> pgup/pgdn scroll</span>
+                  </Show>
+                </text>
               </box>
               <Show when={props.request.action !== "shell" && current.title}>
                 <box flexDirection="row" gap={1} paddingLeft={2} flexShrink={0}>
@@ -211,6 +334,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                   <text fg={theme.text.base}>{current.title}</text>
                 </box>
               </Show>
+              <Show when={!detailsOverflow(option)}>{(_visible) => detailsView(option)}</Show>
             </box>
           )
 
@@ -219,21 +343,45 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               title="Permission required"
               semanticLabel={permissionSemanticLabel(props.request.action, current.title)}
               instance={props.request.id}
-              header={header()}
+              header={header}
+              extraHeight={() => detailsRows()}
+              availableHeight={props.availableHeight}
+              availableWidth={props.availableWidth}
+              scroll={
+                current.sandboxDetails ? (direction) => permissionScroll?.scrollBy(direction, "viewport") : undefined
+              }
               body={(option) => (
-                <Show when={option === "always"} fallback={presentationBody()}>
-                  <box paddingLeft={1} gap={1}>
-                    <For each={permissionAlwaysLines(props.request)}>
-                      {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
-                    </For>
-                  </box>
+                <Show when={option === "always" && !current.sandboxDetails} fallback={presentationBody(option)}>
+                  <scrollbox
+                    id="session.permission.body"
+                    width="100%"
+                    flexGrow={1}
+                    minHeight={0}
+                    viewportOptions={{ paddingLeft: 1 }}
+                    scrollAcceleration={scrollAcceleration()}
+                  >
+                    <box width="100%" flexShrink={0} gap={props.request.action === "sandbox.exec" ? 0 : 1}>
+                      <For each={permissionAlwaysLines(props.request)}>
+                        {(line, index) => (
+                          <text
+                            width="100%"
+                            wrapMode="word"
+                            flexShrink={0}
+                            fg={index() === 0 ? theme.text.muted : theme.text.base}
+                          >
+                            {line}
+                          </text>
+                        )}
+                      </For>
+                    </box>
+                  </scrollbox>
                 </Show>
               )}
               options={
                 props.request.save?.length
                   ? {
                       once: permissionOptionLabel("once"),
-                      always: permissionOptionLabel("always"),
+                      always: permissionOptionLabel("always", props.request.action),
                       reject: permissionOptionLabel("reject"),
                     }
                   : { once: permissionOptionLabel("once"), reject: permissionOptionLabel("reject") }
@@ -411,7 +559,11 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   id?: string
   group?: string
   choicesLabel?: string
-  header?: JSX.Element
+  header?: JSX.Element | ((option: keyof T) => JSX.Element)
+  extraHeight?: (option: keyof T) => number
+  availableHeight?: number
+  availableWidth?: number
+  scroll?: (direction: -1 | 1) => void
   body: JSX.Element | ((option: keyof T) => JSX.Element)
   options: T
   escapeKey?: keyof T
@@ -425,7 +577,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
     selected: keys[0],
     expanded: false,
   })
-  const narrow = createMemo(() => dimensions().width < 80)
+  const narrow = createMemo(() => (props.availableWidth ?? dimensions().width) < 80)
   const shortcuts = Keymap.useShortcuts()
   const id = () => props.id ?? "session.permission"
   const group = () => props.group ?? "Permission"
@@ -440,6 +592,12 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   Keymap.createLayer(() => ({
     mode: "base",
     commands: [
+      ...(props.scroll
+        ? [
+            { bind: "pageup", title: "Previous permission page", group: group(), run: () => props.scroll?.(-1) },
+            { bind: "pagedown", title: "Next permission page", group: group(), run: () => props.scroll?.(1) },
+          ]
+        : []),
       ...(props.escapeKey
         ? [
             {
@@ -508,6 +666,8 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         expanded: store.expanded,
       }))}
       backgroundColor={theme.background.raised.base}
+      minHeight={0}
+      flexShrink={1}
       border={["left"]}
       borderColor={theme.background.action.primary.focused}
       customBorderChars={SplitBorder.customBorderChars}
@@ -515,14 +675,26 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         ? { top: dimensions().height * -1 + 1, bottom: 1, left: 2, right: 2, position: "absolute" }
         : {
             top: 0,
-            maxHeight: 15,
+            maxHeight: Math.min(
+              props.availableHeight ?? dimensions().height,
+              15 + (props.extraHeight?.(store.selected) ?? 0),
+            ),
             bottom: 0,
             left: 0,
             right: 0,
             position: "relative",
           })}
     >
-      <box gap={1} paddingLeft={1} paddingRight={3} paddingTop={1} paddingBottom={1} flexGrow={1}>
+      <box
+        gap={1}
+        paddingLeft={1}
+        paddingRight={3}
+        paddingTop={1}
+        paddingBottom={1}
+        flexGrow={1}
+        flexShrink={1}
+        minHeight={0}
+      >
         <Show
           when={props.header}
           fallback={
@@ -533,7 +705,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
           }
         >
           <box paddingLeft={1} flexShrink={0}>
-            {props.header}
+            {typeof props.header === "function" ? props.header(store.selected) : props.header}
           </box>
         </Show>
         {typeof props.body === "function" ? props.body(store.selected) : props.body}
@@ -558,6 +730,8 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
             label: props.choicesLabel ?? "Permission choices",
           }))}
           flexDirection="row"
+          flexWrap="wrap"
+          maxWidth="100%"
           gap={1}
           flexShrink={0}
         >

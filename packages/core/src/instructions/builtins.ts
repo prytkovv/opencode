@@ -4,6 +4,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, DateTime, Effect, Layer, Schema } from "effect"
 import { Global } from "@opencode/util/global"
 import { Location } from "../location.js"
+import { Sandbox } from "../sandbox.js"
 import { Instructions } from "./index.js"
 
 /** A session's working directory as the model writes it, when one is set. */
@@ -26,6 +27,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const global = yield* Global.Service
     const location = yield* Location.Service
+    const sandbox = yield* Sandbox.Service
     return Service.of({
       load: (input) =>
         Effect.succeed(
@@ -48,7 +50,10 @@ const layer = Layer.effect(
                   projectDirectory: location.project.directory,
                   git: location.vcs?.type === "git" ? "yes" : "no",
                   platform: process.platform,
-                  temporary: global.tmp,
+                  temporary:
+                    sandbox.enabled && sandbox.scratch
+                      ? `  Prefer ${sandbox.scratch} for temporary files; it is writable inside the sandbox and removed when this location closes.`
+                      : preferTemporary(global.tmp),
                 }),
               ),
               render: {
@@ -84,7 +89,7 @@ function environment(
       `  Workspace root folder: ${local.projectDirectory}`,
       `  Is directory a git repo: ${local.git}`,
       `  Platform: ${local.platform}`,
-      preferTemporary(local.temporary),
+      local.temporary,
     ])
   if (cwd.machine)
     return box([
@@ -92,7 +97,7 @@ function environment(
       `  Machine: ${cwd.machine}`,
       `  Commands and relative paths run on ${cwd.machine}, not on this server.`,
     ])
-  return box([`  Working directory: ${cwd.path}`, `  Platform: ${local.platform}`, preferTemporary(local.temporary)])
+  return box([`  Working directory: ${cwd.path}`, `  Platform: ${local.platform}`, local.temporary])
 }
 
 const box = (lines: ReadonlyArray<string>) => ["<env>", ...lines, "</env>"].join("\n")
@@ -100,4 +105,4 @@ const box = (lines: ReadonlyArray<string>) => ["<env>", ...lines, "</env>"].join
 const preferTemporary = (path: string) =>
   `  Prefer ${path} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`
 
-export const node = makeLocationNode({ service: Service, layer, deps: [Global.node, Location.node] })
+export const node = makeLocationNode({ service: Service, layer, deps: [Global.node, Location.node, Sandbox.node] })

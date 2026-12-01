@@ -1,3 +1,4 @@
+import { Sandbox } from "@opencode/core/sandbox"
 import { describe, expect } from "bun:test"
 import { Bus } from "@opencode/core/bus"
 import { Context, Effect, Layer, Sink, Stream } from "effect"
@@ -36,6 +37,7 @@ const shellToolNode = makeLocationNode({
   name: "test/shell-tool-plugin",
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
+    Sandbox.node,
     Agent.node,
     Config.node,
     Environment.node,

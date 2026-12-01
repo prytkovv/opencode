@@ -10,6 +10,7 @@ import { Formatter } from "@opencode/core/formatter"
 import { Location } from "@opencode/core/location"
 import { Machines } from "@opencode/core/machine/machines"
 import { Permission } from "@opencode/core/permission"
+import { Sandbox } from "@opencode/core/sandbox"
 import { AbsolutePath } from "@opencode/core/schema"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Effect, Layer } from "effect"
@@ -31,6 +32,9 @@ export const codeModeServices = (
           LayerNode.group([Environment.node, FileAccess.node, FileMutation.node, FileWrite.node, Location.node]),
           [
             Environment.node.replace(files ? transformEnvironmentFiles(files) : hostEnvironmentLayer),
+            Sandbox.node.replace(
+              Layer.mock(Sandbox.Service, { enabled: false, approval: "on-request", fullDiskRead: false }),
+            ),
             Location.node.replace(
               Layer.succeed(
                 Location.Service,

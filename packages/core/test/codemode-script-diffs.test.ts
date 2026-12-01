@@ -1,3 +1,4 @@
+import { AgentFiles } from "@opencode/core/agent-files"
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
@@ -33,7 +34,7 @@ import { registerToolPlugin, toolIdentity } from "./lib/tool"
 const writeNode = makeLocationNode({
   name: "test/write",
   layer: Layer.effectDiscard(registerToolPlugin(WriteTool.Plugin)),
-  deps: [Tool.node, FileWrite.node, Config.node, Flag.node],
+  deps: [AgentFiles.node, Tool.node, FileWrite.node, Config.node, Flag.node],
 })
 
 const editNode = makeLocationNode({
@@ -55,6 +56,7 @@ const patchNode = makeLocationNode({
   name: "test/patch",
   layer: Layer.effectDiscard(registerToolPlugin(PatchTool.Plugin)),
   deps: [
+    AgentFiles.node,
     Tool.node,
     FileAccess.node,
     FileMutation.node,

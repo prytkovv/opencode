@@ -85,6 +85,7 @@ import type { ProjectedPrompt } from "../../prompt/codec"
 import { deduplicateVisibleImages } from "../../prompt/attachment"
 import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
+import { isSandboxPermission } from "../../util/permission"
 import { PermissionPrompt } from "./permission"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
@@ -210,7 +211,11 @@ export function Session(props: {
       (sessionID) => data.session.permission.list(sessionID) ?? [],
     )
   })
-  const promptedPermissions = createMemo(() => (local.permission.mode === "autoaccept" ? [] : permissions()))
+  const promptedPermissions = createMemo(() =>
+    local.permission.mode === "autoaccept"
+      ? permissions().filter((request) => isSandboxPermission(request.action))
+      : permissions(),
+  )
   // The shown request stays until it is answered, so a newer one can't take its place under the cursor.
   const promptedPermission = createMemo((previous?: PermissionRequest) => {
     const requests = promptedPermissions()
@@ -249,6 +254,8 @@ export function Session(props: {
 
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
+  const [sessionHeight, setSessionHeight] = createSignal(0)
+  const [sessionWidth, setSessionWidth] = createSignal(0)
   const thinkingMode = createMemo<ThinkingMode>(() => config.session?.thinking ?? "hide")
   const showScrollbar = createMemo(() => config.session?.scrollbar ?? false)
   const markdownMode = createMemo(() => config.session?.markdown ?? "rendered")
@@ -278,7 +285,7 @@ export function Session(props: {
   createEffect(() => {
     if (local.permission.mode !== "autoaccept") return
     permissions().forEach((request) => {
-      if (autoApproved.has(request.id)) return
+      if (isSandboxPermission(request.action) || autoApproved.has(request.id)) return
       autoApproved.add(request.id)
       void data.session.permission
         .reply({
@@ -1667,6 +1674,10 @@ export function Session(props: {
         <box
           flexGrow={1}
           minHeight={0}
+          onSizeChange={function () {
+            setSessionHeight(this.height)
+            setSessionWidth(this.width)
+          }}
           paddingBottom={1}
           paddingLeft={dimensions().width < 44 ? 1 : 2}
           paddingRight={dimensions().width < 44 ? 1 : 2}
@@ -1772,7 +1783,12 @@ export function Session(props: {
                     {(_) => {
                       const request = promptedPermission()
                       return request ? (
-                        <PermissionPrompt request={request} directory={session()?.location.directory} />
+                        <PermissionPrompt
+                          request={request}
+                          directory={session()?.location.directory}
+                          availableHeight={Math.max(1, sessionHeight() - 2)}
+                          availableWidth={Math.max(1, sessionWidth() - (dimensions().width < 44 ? 2 : 4))}
+                        />
                       ) : null
                     }}
                   </Show>
@@ -2980,8 +2996,11 @@ function useToolPermission(part: () => SessionMessageAssistantTool | undefined) 
   const data = useData()
   const local = useLocal()
   return createMemo(() => {
-    if (local.permission.mode === "autoaccept") return false
-    const request = data.session.permission.list(ctx.sessionID)?.[0]
+    const requests = data.session.permission.list(ctx.sessionID)
+    const request =
+      local.permission.mode === "autoaccept"
+        ? requests?.find((item) => isSandboxPermission(item.action))
+        : requests?.[0]
     return request?.source?.type === "tool" && request.source.id === part()?.id
   })
 }

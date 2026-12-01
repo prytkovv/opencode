@@ -7,7 +7,9 @@ import { sameDirectory } from "@opencode/util/path"
 import path, { dirname, join } from "path"
 import { Effect, FiberMap, PubSub, Semaphore, Stream } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/http"
+import { AgentFiles } from "../../agent-files.js"
 import { Config } from "../../config.js"
+import { Environment } from "../../environment/index.js"
 import { Watcher } from "../../filesystem/watcher.js"
 import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Instructions } from "../../instructions/index.js"
@@ -25,6 +27,7 @@ export const Plugin = define({
     // entries are explicit requests, not discovery.
     yield* Effect.gen(function* () {
       const config = yield* Config.Service
+      const agentFiles = yield* AgentFiles.Service
       const fs = yield* FSUtil.Service
       const global = yield* Global.Service
       const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
@@ -66,7 +69,21 @@ export const Plugin = define({
       }
 
       // A missing file may be mid-save and is transient; a denied file (e.g. outside a sandbox grant) stays absent.
-      const read = Effect.fn("ConfigInstructionPlugin.read")(function* (filepath: string) {
+      const read = Effect.fn("ConfigInstructionPlugin.read")(function* (filepath: string, project = false) {
+        if (project && agentFiles.sandboxed)
+          return yield* agentFiles.files.read(filepath).pipe(
+            Effect.map(
+              ({ bytes }) => new InstructionDiscovery.File({ path: filepath, content: Buffer.from(bytes).toString() }),
+            ),
+            Effect.catchTags({
+              "Environment.NotFound": () => Effect.undefined,
+              "Environment.WrongKind": () => Effect.succeed("denied" as const),
+              "Environment.Failed": (error: Environment.Failed) =>
+                Effect.logDebug("project instruction skipped", { path: filepath, cause: error.cause }).pipe(
+                  Effect.as("denied" as const),
+                ),
+            }),
+          )
         return yield* fs.readFileString(filepath).pipe(
           Effect.map((content) => new InstructionDiscovery.File({ path: filepath, content })),
           Effect.catchIf(
@@ -94,7 +111,7 @@ export const Plugin = define({
         const found = yield* fs.up({ targets: names, start, stop, type: "file" })
         const walked = yield* Effect.forEach(InstructionDiscovery.preferAgents(found), fs.resolve)
         const discovered = new Set(walked.filter((file) => discovery.global || !globalFiles.includes(file)))
-        const files = yield* Effect.forEach(discovered, read, { concurrency: "unbounded" })
+        const files = yield* Effect.forEach(discovered, (file) => read(file, true), { concurrency: "unbounded" })
         if (files.some((file) => file === undefined)) return Instructions.unavailable
         return files.filter((file) => file instanceof InstructionDiscovery.File)
       })

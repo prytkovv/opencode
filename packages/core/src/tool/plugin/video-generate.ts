@@ -9,6 +9,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Effect, Schema, Scope, Stream } from "effect"
 import { toolFailure } from "../runtime.js"
+import { AgentFiles } from "../../agent-files.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { Environment } from "../../environment/index.js"
@@ -17,6 +18,7 @@ import { BlobStore } from "../../blob-store.js"
 import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
+import { Sandbox } from "../../sandbox.js"
 import { Session } from "../../session.js"
 import { BackgroundResult } from "../../session/background-result.js"
 import { SessionMessage } from "../../session/message.js"
@@ -176,6 +178,8 @@ export const Plugin = {
   effect: Effect.fn("VideoGenerateTool.Plugin")(function* (ctx: Context) {
     const access = yield* FileAccess.Service
     const environment = yield* Environment.Service
+    const agentFiles = yield* AgentFiles.Service
+    const sandbox = yield* Sandbox.Service
     const videos = yield* VideoGeneration.Service
     const blobs = yield* BlobStore.Service
     const fs = yield* FSUtil.Service
@@ -236,14 +240,23 @@ export const Plugin = {
           })
         : yield* Effect.gen(function* () {
             const target = yield* access.authorizeRead(value, context)
-            const info = yield* target.environment.files
+            const files = agentFiles.sandboxed ? agentFiles.files : target.environment.files
+            const info = yield* files
               .stat(target.absolute)
               .pipe(
                 Effect.catchTag("Environment.NotFound", () => new ToolFailure({ message: `File not found: ${value}` })),
               )
             if (info.size > MAX_INPUT_BYTES)
               return yield* new ToolFailure({ message: `${value} is larger than 100 MiB.` })
-            const bytes = (yield* target.environment.files.read(target.absolute)).bytes
+            const bytes = agentFiles.sandboxed
+              ? Buffer.concat(
+                  yield* Environment.stream(files, target.absolute, { bytesToRead: MAX_INPUT_BYTES + 1 }).pipe(
+                    Stream.runCollect,
+                  ),
+                )
+              : (yield* files.read(target.absolute)).bytes
+            if (bytes.length > MAX_INPUT_BYTES)
+              return yield* new ToolFailure({ message: `${value} is larger than 100 MiB.` })
             const mime = Media.detectMediaType(bytes)
             if (mime === undefined)
               return yield* new ToolFailure({ message: `${value} is not a supported image, video or audio file.` })
@@ -299,6 +312,10 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              if (sandbox.enabled && (sandbox.unavailable || !sandbox.scratch))
+                return yield* new ToolFailure({
+                  message: "Sandboxed video generation requires a supported local execution host.",
+                })
               const model = yield* resolveModel(input.model, context.sessionID)
               const ref = `${model.providerID}/${model.id}`
               if (input.aspect !== undefined && !Schema.is(VideoAspectRatio)(input.aspect))
@@ -323,6 +340,7 @@ export const Plugin = {
                   save: [FileAccess.always(target)],
                   ...Permission.invocation(context),
                 })
+                yield* agentFiles.checkWrites([{ path: target.absolute, operation: "write" }])
               }
               const start = input.start ? yield* readFrame(input.start, context) : undefined
               const end = input.end ? yield* readFrame(input.end, context) : undefined
@@ -348,14 +366,15 @@ export const Plugin = {
                 { location: (yield* sessions.get(context.sessionID)).location },
               )
               const id = started.id
-              const file = target?.absolute ?? path.join(global.tmp, "videos", context.sessionID, `${id}.mp4`)
+              const file =
+                target?.absolute ?? path.join(sandbox.scratch ?? global.tmp, "videos", context.sessionID, `${id}.mp4`)
               yield* track({
                 jobs,
                 sessions,
                 videos,
                 blobs,
                 fs,
-                files: target?.environment.files ?? environment.files,
+                files: agentFiles.sandboxed ? agentFiles.files : (target?.environment.files ?? environment.files),
                 scope,
                 notificationID: SessionMessage.ID.create(),
                 sessionID: context.sessionID,

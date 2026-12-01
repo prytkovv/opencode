@@ -5,6 +5,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Array, Context, Effect, Layer, Schema } from "effect"
 import path from "path"
+import { AgentFiles } from "./agent-files.js"
 import { Environments } from "./environment/environments.js"
 import { Environment } from "./environment/index.js"
 import { EnvironmentPath } from "./environment/path.js"
@@ -126,7 +127,9 @@ const slash = (value: string) => value.replaceAll("\\", "/")
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const environment = yield* Environment.Service
+    const agentFiles = yield* AgentFiles.Service
+    const host = yield* Environment.Service
+    const environment = agentFiles.sandboxed ? { ...host, files: agentFiles.files } : host
     const exists = (file: string) => Environment.exists(environment.files, file)
     const location = yield* Location.Service
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
@@ -175,6 +178,11 @@ const layer = Layer.effect(
           : undefined
       const from = base ?? workingDirectory
       const id = parsed?.environment ?? from.environment.id
+      if (agentFiles.sandboxed && id !== environment.id)
+        return yield* new Environment.Failed({
+          path: text,
+          cause: new Error("Remote machine paths are unavailable while sandboxing is enabled."),
+        })
       if (id === environment.id) {
         const written = parsed?.path ?? text
         const origin = parsed ? location.directory : from.absolute
@@ -279,7 +287,12 @@ const layer = Layer.effect(
           action: "external_directory",
           directory,
           resource: slash(path.join(directory, "*")),
-          save: slash(path.join((yield* Project.root({ exists }, directory)) ?? directory, "*")),
+          save: slash(
+            path.join(
+              (agentFiles.sandboxed ? undefined : yield* Project.root({ exists }, directory)) ?? directory,
+              "*",
+            ),
+          ),
         },
         environment,
       } satisfies Target
@@ -336,6 +349,7 @@ const layer = Layer.effect(
       if (!request) return
       yield* permission.assert({
         ...request,
+        prompt: agentFiles.sandboxed ? "skip" : undefined,
         ...(metadata === undefined ? {} : { metadata }),
         ...Permission.invocation(context),
       })
@@ -366,6 +380,7 @@ const layer = Layer.effect(
       if (!sibling) yield* authorizeExternal([target], context)
       yield* permission.assert({
         action: "read",
+        prompt: agentFiles.sandboxed ? "skip" : undefined,
         resources: [target.resource],
         save: [always(target)],
         ...Permission.invocation(context),
@@ -380,5 +395,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Environment.node, Environments.node, Flag.node, Location.node, Permission.node],
+  deps: [AgentFiles.node, Environment.node, Environments.node, Flag.node, Location.node, Permission.node],
 })

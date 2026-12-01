@@ -8,6 +8,8 @@ import { collectStream, waitForAbort } from "@opencode/util/process"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import type { Environment } from "./environment/index.js"
 import { NonNegativeInt, PositiveInt, RelativePath } from "./schema.js"
+import { SandboxPolicy } from "./sandbox/policy.js"
+import { Sandbox } from "./sandbox.js"
 import { RipgrepBinary } from "./ripgrep/binary.js"
 
 /**
@@ -135,8 +137,10 @@ const normalizePath = (value: string) =>
 const isInvalidPattern = (stderr: string) =>
   stderr.includes("regex parse error") || stderr.includes("error parsing regex")
 
-const layer = Layer.effect(
-  Service,
+/** Separate agent adapter: UI/index searches retain their trusted host binding. */
+export class AgentService extends Context.Service<AgentService, Interface>()("@opencode/AgentRipgrep") {}
+
+const make = (sandbox?: Sandbox.Interface) =>
   Effect.gen(function* () {
     const binary = yield* RipgrepBinary.Service
 
@@ -152,15 +156,31 @@ const layer = Layer.effect(
     }) => {
       const program = Effect.scoped(
         Effect.gen(function* () {
-          const command = !input.environment.rg
-            ? yield* failure(`Search is not available on ${input.environment.id} yet.`)
-            : input.environment.local
-              ? yield* binary.filepath
-              : yield* input.environment.rg.pipe(
-                  Effect.mapError((cause) => failure(`Unable to resolve ripgrep on ${input.environment.id}`, cause)),
-                )
+          if (sandbox?.enabled && !input.environment.local)
+            return yield* failure("Remote searches are unavailable while sandboxing is enabled.")
+          const executable = sandbox?.enabled
+            ? yield* binary.standalone
+            : !input.environment.rg
+              ? yield* failure(`Search is not available on ${input.environment.id} yet.`)
+              : input.environment.local
+                ? yield* binary.filepath
+                : yield* input.environment.rg.pipe(
+                    Effect.mapError((cause) => failure(`Unable to resolve ripgrep on ${input.environment.id}`, cause)),
+                  )
+          const spec = sandbox?.enabled ? yield* sandbox.search(executable, input.cwd) : undefined
+          const launch = spec
+            ? (yield* SandboxPolicy.acquireScoped(spec).pipe(Effect.mapError((cause) => failure(String(cause)))))
+                .command
+            : undefined
           const handle = yield* input.environment.spawner.spawn(
-            ChildProcess.make(command, input.args, { cwd: input.cwd, extendEnv: true, stdin: "ignore" }),
+            ChildProcess.make(launch?.command ?? executable, [...(launch?.args ?? []), ...input.args], {
+              cwd: input.cwd,
+              env: launch?.env,
+              extendEnv: !launch,
+              stdin: "ignore",
+              detached: Boolean(launch) && process.platform !== "win32",
+              ...(launch ? { forceKillAfter: "1 second" } : {}),
+            }),
           )
           const stderrFiber = yield* collectStream(handle.stderr, ERROR_BYTES).pipe(
             Effect.map((output) => output.buffer.toString("utf8")),
@@ -192,7 +212,7 @@ const layer = Layer.effect(
           if (input.pattern && code === 2 && isInvalidPattern(stderr)) {
             return yield* new InvalidPatternError({ pattern: input.pattern, message: stderr.trim() })
           }
-          if (code !== 0 && code !== 1 && code !== 2) {
+          if ((sandbox?.enabled && code === 2 && rows.length === 0) || (code !== 0 && code !== 1 && code !== 2)) {
             return yield* failure(stderr.trim() || `ripgrep failed with code ${code}`)
           }
           return code === 1 ? [] : rows
@@ -322,7 +342,18 @@ const layer = Layer.effect(
           ),
         ),
     })
-  }),
-)
+  })
 
-export const node = makeLocationNode({ service: Service, layer, deps: [RipgrepBinary.node] })
+export const node = makeLocationNode({
+  service: Service,
+  layer: Layer.effect(Service, make()),
+  deps: [RipgrepBinary.node],
+})
+export const agentNode = makeLocationNode({
+  service: AgentService,
+  layer: Layer.effect(
+    AgentService,
+    Sandbox.Service.use((sandbox) => make(sandbox)),
+  ),
+  deps: [RipgrepBinary.node, Sandbox.node],
+})

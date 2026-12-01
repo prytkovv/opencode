@@ -11,6 +11,7 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { Sandbox } from "@opencode/core/sandbox"
 import { Tool } from "@opencode/core/tool"
 import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { WorktreeTable } from "@opencode/core/worktree/sql"
@@ -160,15 +161,105 @@ const worktreeIt = testEffect(
   makePluginTestLayer(
     permissionLayer({
       assert: (input) =>
-        Effect.sync(() => approvals.assertions.push(input)).pipe(
-          Effect.andThen(
-            approvals.rejectEdit && input.action === "edit"
-              ? Effect.fail(new Permission.CorrectedError({ feedback: "Keep this worktree" }))
-              : Effect.void,
-          ),
-        ),
+        Effect.gen(function* () {
+          approvals.assertions.push(input)
+          if (approvals.rejectEdit && input.action === "edit")
+            return yield* new Permission.CorrectedError({ feedback: "Keep this worktree" })
+        }),
     }),
   ),
+)
+
+worktreeIt.live("agent session moves cannot change the active sandbox workspace", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    const sandbox = yield* Sandbox.Service
+    const registry = yield* Tool.Service
+    const target = yield* tmpdirScoped()
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    approvals.assertions.length = 0
+    const host = yield* PluginHost.make(plugins, "test")
+    let moved = false
+    yield* OpenCodeTools.Plugin.effect({
+      ...host,
+      session: {
+        ...host.session,
+        move: () =>
+          Effect.sync(() => {
+            moved = true
+          }),
+      },
+    }).pipe(Effect.provideService(Sandbox.Service, { ...sandbox, enabled: true }))
+    const result = yield* executeTool(registry, {
+      sessionID: session.id,
+      ...toolIdentity,
+      call: {
+        type: "tool-call",
+        id: "move-sandbox",
+        name: "execute",
+        input: { code: `return await tools.opencode.session.move(${JSON.stringify({ directory: target.path })})` },
+      },
+    })
+    expect(result).toMatchObject({ metadata: { error: true } })
+    expect(moved).toBe(false)
+    expect(approvals.assertions).not.toContainEqual(expect.objectContaining({ action: "sandbox.workspace" }))
+    expect((yield* sessions.get(session.id)).location.directory).toBe(location.directory)
+  }),
+)
+
+worktreeIt.live("sandboxed worktree mutations cannot reach host services directly or through Code Mode", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sandbox = yield* Sandbox.Service
+    const registry = yield* Tool.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    const host = yield* PluginHost.make(plugins, "test")
+    yield* OpenCodeTools.Plugin.effect({
+      ...host,
+      worktree: {
+        ...host.worktree,
+        create: () => Effect.die("Sandboxed tool reached host worktree creation"),
+        remove: () => Effect.die("Sandboxed tool reached host worktree removal"),
+      },
+    }).pipe(Effect.provideService(Sandbox.Service, { ...sandbox, enabled: true }))
+    for (const [name, input] of [
+      ["worktree_create", { name: "blocked" }],
+      ["worktree_remove", { directory: location.directory, force: true }],
+    ] as const) {
+      // Disabling Code Mode exposes the same registered leaf as a direct tool.
+      const direct = yield* registry
+        .snapshot(Permission.Policy.fromRules([{ action: "execute", resource: "*", effect: "deny" }]))
+        .pipe(
+          Effect.flatMap((snapshot) =>
+            snapshot.execute({
+              sessionID: session.id,
+              ...toolIdentity,
+              call: { type: "tool-call", id: `direct-${name}`, name: `opencode_${name}`, input },
+            }),
+          ),
+          Effect.flip,
+        )
+      expect(direct.message).toContain("unavailable while sandboxing is enabled")
+      const code = yield* executeTool(registry, {
+        sessionID: session.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: `code-${name}`,
+          name: "execute",
+          input: { code: `return await tools.opencode.${name}(${JSON.stringify(input)})` },
+        },
+      })
+      expect(code.metadata).toMatchObject({ error: true })
+      expect(code.content?.[0]).toMatchObject({
+        text: expect.stringContaining("unavailable while sandboxing is enabled"),
+      })
+    }
+  }),
 )
 
 worktreeIt.live("creates, lists, and removes worktrees for the plugin's project", () =>

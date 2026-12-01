@@ -149,6 +149,7 @@ export const prepare = Effect.fn("Skill.prepare")(function* (
   fs: FSUtil.Interface,
   skill: Info,
   virtualFiles?: ReadonlyArray<FilePath>,
+  options?: { scanDisk?: boolean },
 ) {
   const location = locate(skill)
   if (location._tag === "virtual") {
@@ -165,7 +166,7 @@ export const prepare = Effect.fn("Skill.prepare")(function* (
   }
   const directory = location.directory
   const files =
-    path.basename(skill.path) === "SKILL.md"
+    options?.scanDisk !== false && path.basename(skill.path) === "SKILL.md"
       ? (yield* fs.scan("**/*", {
           cwd: directory,
           absolute: true,

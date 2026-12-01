@@ -2,8 +2,10 @@ import { describe, expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import type { Media } from "@opencode/ai/effect"
+import { AgentFiles } from "@opencode/core/agent-files"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
+import { Environment } from "@opencode/core/environment/index"
 import { Generate } from "@opencode/core/generate"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
@@ -11,6 +13,7 @@ import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
+import { Sandbox } from "@opencode/core/sandbox"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { Tool } from "@opencode/core/tool"
@@ -18,6 +21,7 @@ import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { VideoGenerateTool } from "@opencode/core/tool/plugin/video-generate"
 import { Document, Event, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
+import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Effect, Layer, Schedule, Stream } from "effect"
 import { advance } from "./lib/clock"
 import { testEffect } from "./lib/effect"
@@ -36,7 +40,7 @@ const fixture = {
   videos: 1,
 }
 
-const it = testEffect(
+const videoTestLayer = (replacements: LayerNode.Replacements = []) =>
   makePluginTestLayer(
     permissionLayer({
       assertNotDenied: () => Effect.void,
@@ -70,7 +74,24 @@ const it = testEffect(
         },
       }),
     ),
-  ),
+    replacements,
+  )
+
+const it = testEffect(videoTestLayer())
+const unavailable = new Sandbox.UnavailableError({
+  message: "Sandboxed operations require a supported local execution host.",
+})
+const noLocalSandbox = testEffect(
+  videoTestLayer([
+    Sandbox.node.mock({
+      enabled: true,
+      unavailable,
+      scratch: undefined,
+      approval: "on-request",
+      fullDiskRead: false,
+      files: Effect.fail(unavailable),
+    }),
+  ]),
 )
 
 const videoModel = (providerID: string, id: string) =>
@@ -152,6 +173,38 @@ const until = (expected: boolean) =>
 const kinds = (assets: ReadonlyArray<Media.Asset> | undefined) => assets?.map((asset) => asset.mediaType)
 
 describe("generate_video", () => {
+  noLocalSandbox.effect("rejects generation before provider submission when the sandbox has no local host", () =>
+    Effect.gen(function* () {
+      yield* videoModel("test", "director")
+      const { run } = yield* setup()
+      const result = yield* run({ prompt: "A still life", start: "https://example.test/frame.png" })
+      expect(fixture.starts).toEqual([])
+      expect(result).toMatchObject({
+        status: "error",
+        error: {
+          type: "tool.execution",
+          message: "Sandboxed video generation requires a supported local execution host.",
+        },
+      })
+    }),
+  )
+
+  it.effect("uses the sandbox file service for input media and generated video", () =>
+    Effect.gen(function* () {
+      yield* videoModel("test", "director")
+      const files = Environment.makeFiles(Environment.makeMemoryDriver())
+      const { run, notice, directory } = yield* setup().pipe(
+        Effect.provideService(AgentFiles.Service, { sandboxed: true, files, checkWrites: () => Effect.void }),
+      )
+      yield* files.write(path.join(directory, "frame.png"), Buffer.from(PNG, "base64"))
+      const result = yield* run({ prompt: "A still life", start: "frame.png", path: "video.mp4" })
+      expect(yield* notice(result)).toContain("Saved video")
+      const output = path.join(directory, "video.mp4")
+      expect(yield* Effect.promise(() => Bun.file(output).exists())).toBe(false)
+      expect((yield* files.read(output)).bytes).toEqual(new Uint8Array([...MP4, 0]))
+    }),
+  )
+
   it.live("is on by default while a video model is available, and off with experimental.video_generate: false", () =>
     Effect.gen(function* () {
       yield* setup()
