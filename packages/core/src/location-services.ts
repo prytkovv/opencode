@@ -20,6 +20,7 @@ import { Instance } from "./instance.js"
 import { Location } from "./location.js"
 import { LocationLifecycle } from "./location-lifecycle.js"
 import { LocationServiceMap } from "./location-service-map.js"
+import { Sandbox } from "./sandbox.js"
 
 export { LocationServiceMap } from "./location-service-map.js"
 
@@ -27,10 +28,11 @@ export type LocationServices = Instance.Services
 
 const HELD_WARNING_AFTER = "30 seconds"
 
-/** A cached instance: a Location's default one, or a private one a registered builder keyed within the Location. */
+/** A cached instance for a workspace, server configuration, or a registered private builder. */
 interface Key {
   readonly ref: Location.Ref
   readonly instance: { readonly owner: number; readonly key: string } | undefined
+  readonly purpose?: "configuration"
 }
 
 /** The default selector: every Session shares its Location's default instance. */
@@ -104,7 +106,10 @@ export function buildLocationServiceMap(
       const boot = (key: Key, resolved: LayerNode.Host) =>
         key.instance
           ? privateBuilds[key.instance.owner](key.ref, key.instance.key, resolved)
-          : Instance.layer(key.ref, { host: resolved })
+          : Instance.layer(key.ref, {
+              host: resolved,
+              replacements: key.purpose === "configuration" ? [Sandbox.node.replace(Sandbox.configurationNode)] : [],
+            })
       // Registered when the lookup starts, before any configuration is awaited, so an invalidation that
       // arrives mid-boot detaches it.
       const builds = MutableHashMap.empty<Key, { close?: Effect.Effect<void> }>()
@@ -173,7 +178,11 @@ export function buildLocationServiceMap(
         }),
       )
       const cached = Effect.map(RcMap.keys(inner.rcMap), (keys) => Array.from(keys))
-      const at = (ref: Location.Ref): Key => ({ ref: LocationServiceMap.canonical(ref), instance: undefined })
+      const at = (ref: Location.Ref, purpose?: Key["purpose"]): Key => ({
+        ref: LocationServiceMap.canonical(ref),
+        instance: undefined,
+        purpose,
+      })
       const get = (key: Key): Layer.Layer<LocationServices, Instance.Error> =>
         Layer.suspend(() => (reentrant() ? Layer.unwrap(Effect.die(reentrantError())) : inner.get(key)))
       const contextEffect = (key: Key) =>
@@ -215,7 +224,7 @@ export function buildLocationServiceMap(
       const evictAll = (keys: readonly Key[]) =>
         Effect.forEach(keys, evict, { discard: true, concurrency: "unbounded" }).pipe(Effect.uninterruptible)
       const map: LocationServiceMap.Interface = {
-        get: (ref) => get(at(ref)),
+        get: (ref, purpose) => get(at(ref, purpose)),
         contextEffect: (ref) => contextEffect(at(ref)),
         contextEffectOption: (ref) =>
           Effect.suspend(() => (reentrant() ? Effect.die(reentrantError()) : inner.contextEffectOption(at(ref)))),

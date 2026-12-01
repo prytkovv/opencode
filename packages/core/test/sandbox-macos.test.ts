@@ -280,7 +280,7 @@ kernel.each([false, true])(
   },
 )
 
-const homebrewPython = Bun.which("/opt/homebrew/bin/python3")
+const homebrewPython = Bun.which(process.env.OPENCODE_TEST_HOMEBREW_PYTHON ?? "/opt/homebrew/bin/python3")
 const homebrewKernel = backend && homebrewPython ? test : test.skip
 homebrewKernel(
   "default strict reads run Homebrew Python and list binaries while excluding configuration and service data",
