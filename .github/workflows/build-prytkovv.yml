@@ -1,0 +1,72 @@
+name: Build opencode-2.6.1-prytkovv
+
+on:
+  push:
+    branches: [opencode-2.6.1-prytkovv]
+
+permissions:
+  contents: read
+
+env:
+  ARTIFACT_NAME: opencode-2.6.1-prytkovv
+  OPENCODE_CHANNEL: latest
+  OPENCODE_VERSION: "2.6.1"
+
+jobs:
+  macos-arm64:
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-bun
+        with:
+          cache: "false"
+
+      - name: Test local file handling
+        working-directory: packages/util
+        run: bun test ./src/open.test.ts
+
+      - name: Test compact tab tooltips and Markdown links
+        working-directory: packages/tui
+        run: bun test --timeout 30000 ./test/component/session-tabs-rail.test.tsx ./test/ui/link.test.tsx ./test/app-links.test.ts
+
+      - name: Extract the official Web UI
+        run: |
+          archive="$RUNNER_TEMP/upstream-opencode.zip"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --output "$archive" "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-darwin-arm64.zip"
+          echo "9e7a7088b10584442031523d6881a105f9b8cf290ff2dab3bb1f28ee1876c7b9  $archive" | shasum -a 256 -c -
+          unzip -p "$archive" opencode > "$RUNNER_TEMP/upstream-opencode"
+          bun run .github/build-hotfix/extract-release-web.ts "$RUNNER_TEMP/upstream-opencode" "$RUNNER_TEMP/opencode-web"
+
+      - name: Build native CLI
+        working-directory: packages/cli
+        env:
+          OPENCODE_WEB_DIR: ${{ runner.temp }}/opencode-web
+        run: |
+          test "$(uname -m)" = arm64
+          bun run script/build.ts --single --skip-install
+
+      - name: Verify and package executable
+        working-directory: packages/cli
+        run: |
+          bin=dist/cli-darwin-arm64/bin/opencode
+          file -b "$bin" | grep -E '^Mach-O 64-bit executable arm64([[:space:],]|$)'
+          version=$("$bin" --version)
+          printf '%s\n' "$version"
+          test "$version" = "opencode v$OPENCODE_VERSION"
+          install -m 755 "$bin" "$RUNNER_TEMP/$ARTIFACT_NAME"
+          tar -czf "$RUNNER_TEMP/$ARTIFACT_NAME.tar.gz" -C "$RUNNER_TEMP" "$ARTIFACT_NAME"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/${{ env.ARTIFACT_NAME }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
